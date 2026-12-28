@@ -225,21 +225,28 @@ class Service:
 
     def __init__(self, *args):
         self.process = subprocess.Popen([str(SPOTLITE), *map(str, args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, text=True, bufsize=1)
+                                        stderr=subprocess.DEVNULL)
         self.next_id = 0
+        self.read = b""
 
     def line(self, timeout=60):
+        """The next line. Read from the pipe itself: select() doesn't see a second line that a file object already took
+        with the first, and waited for it until the helper went idle."""
         import select
-        ready, _, _ = select.select([self.process.stdout], [], [], timeout)
-        if not ready:
-            return None
-        line = self.process.stdout.readline()
-        return json.loads(line) if line else None
+        deadline = time.time() + timeout
+        while b"\n" not in self.read:
+            ready, _, _ = select.select([self.process.stdout], [], [], max(0, deadline - time.time()))
+            data = os.read(self.process.stdout.fileno(), 65536) if ready else b""
+            if not data:
+                return None
+            self.read += data
+        line, self.read = self.read.split(b"\n", 1)
+        return json.loads(line)
 
     def ask(self, request, timeout=60):
         self.next_id += 1
         request["id"] = self.next_id
-        self.process.stdin.write(json.dumps(request) + "\n")
+        self.process.stdin.write((json.dumps(request) + "\n").encode())
         self.process.stdin.flush()
         deadline = time.time() + timeout
         while time.time() < deadline:
