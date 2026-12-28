@@ -458,7 +458,7 @@ fn debug_reshow(app: AppHandle) {
 fn debug_report(app: AppHandle, shell: State<'_, Arc<Shell>>, mut report: Value) {
     #[cfg(target_os = "linux")]
     if let Some(fields) = report.as_object_mut().filter(|fields| fields.contains_key("case")) {
-        fields.insert("web_view".into(), browser::panel_url().is_some().into());
+        fields.insert("web_view".into(), browser::panel_shows().into());
     }
     println!("{report}");
     if shell.options.debug_quit {
