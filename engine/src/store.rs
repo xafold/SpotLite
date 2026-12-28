@@ -121,9 +121,17 @@ pub fn half(vector: &[f32]) -> Vec<u8> {
 
 impl Store {
     pub fn open(directory: &Path, name: &str) -> Result<Store> {
-        std::fs::create_dir_all(directory)?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // What's in your files is yours alone to read: the folder (when it's made here) and the database, whose log
+        // files take its permissions.
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
         let file = directory.join(name);
         let db = Connection::open(&file)?;
+        if std::fs::metadata(&file).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0) {
+            for part in ["", "-wal", "-shm"] {
+                let _ = std::fs::set_permissions(format!("{}{part}", file.display()), std::fs::Permissions::from_mode(0o600));
+            }
+        }
         db.busy_timeout(Duration::from_secs(5))?;
         // Two processes opening a new index at once: the switch to WAL can fail at once with "database is locked"
         // rather than wait, so it's tried again for up to five seconds.
@@ -321,18 +329,50 @@ impl Store {
                 "SELECT id FROM files WHERE kind = 'video' AND (state = 'skipped' OR \
                  (state = 'done' AND json_extract(info, '$.frames') = '0'))")?;
         }
+        // Every time, what wasn't the file's fault: ffmpeg wasn't there, the disk was full.
+        if crate::extract::ffmpeg_available() {
+            again += self.requeue_found(None, &format!(
+                "SELECT id FROM files WHERE state = 'failed' AND detail LIKE '%{}%'", crate::extract::NO_FFMPEG.replace('\'', "\'\'")))?;
+            // Before that was noted, they came out as empty.
+            if self.meta("read_with_ffmpeg")?.is_none() {
+                again += self.requeue_once("read_with_ffmpeg",
+                    "SELECT id FROM files WHERE kind IN ('audio', 'video') AND state = 'skipped'")?;
+            }
+        }
+        again += self.requeue_found(None,
+            "SELECT id FROM files WHERE state = 'failed' AND (detail LIKE '%disk is full%' OR detail LIKE '%database is locked%' \
+             OR detail LIKE '%No space left%')")?;
+        // Documents that hold passwords, read before their names were looked at: what was read of them goes.
+        if self.meta("password_files")?.is_none() {
+            let mut statement = self.db.prepare("SELECT id, path FROM files WHERE kind IN ('doc', 'pdf') AND state != 'pending'")?;
+            let files = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let found: Vec<i64> = files.into_iter().filter(|(_, path)| crate::rules::holds_passwords(path)).map(|f| f.0).collect();
+            again += self.requeue_all(Some("password_files"), &found)?;
+        }
         Ok(again)
     }
 
     /// The files `query` finds go back in the queue, and `key` is noted so it happens once.
     fn requeue_once(&self, key: &str, query: &str) -> Result<usize> {
+        self.requeue_found(Some(key), query)
+    }
+
+    fn requeue_found(&self, key: Option<&str>, query: &str) -> Result<usize> {
         let files = self.db.prepare(query)?.query_map([], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.requeue_all(key, &files)
+    }
+
+    fn requeue_all(&self, key: Option<&str>, files: &[i64]) -> Result<usize> {
+        if files.is_empty() && key.is_none() {
+            return Ok(0);
+        }
         self.transaction(|| {
-            for &id in &files {
+            for &id in files {
                 self.requeue(id)?;
             }
-            self.set_meta(key, Some("1"))
+            key.map_or(Ok(()), |key| self.set_meta(key, Some("1")))
         })?;
         Ok(files.len())
     }
@@ -474,6 +514,17 @@ impl Store {
         Ok(())
     }
 
+    /// Before a file's segments are added: the ones there already go (of a later step, only its own places), so that a
+    /// file read twice, by the app and `spotlite index` at once, isn't in the index twice.
+    pub fn make_way(&self, file: i64, places: Option<&std::ops::Range<usize>>) -> Result<()> {
+        let Some(places) = places else { return self.delete_segments(file, true) };
+        let filter = "file = ? AND kind != 'name' AND loc > ? AND loc <= ?";
+        let values = params![file, places.start as f64, places.end as f64];
+        self.db.prepare_cached(&format!("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE {filter})"))?.execute(values)?;
+        self.db.prepare_cached(&format!("DELETE FROM segments WHERE {filter}"))?.execute(values)?;
+        Ok(())
+    }
+
     fn delete_segments(&self, file: i64, keeping_name: bool) -> Result<()> {
         let filter = if keeping_name { "AND kind != 'name'" } else { "" };
         self.db.execute(&format!("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ? {filter})"), [file])?;
@@ -503,18 +554,21 @@ impl Store {
         Ok(counts)
     }
 
-    /// Each file's kind, for search.
-    pub fn file_kinds(&self) -> Result<HashMap<i64, FileKind>> {
-        let mut statement = self.db.prepare("SELECT id, kind FROM files")?;
-        let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
-        let mut kinds = HashMap::new();
-        for row in rows {
-            let (id, kind) = row?;
-            if let Some(kind) = FileKind::parse(&kind) {
+    /// Each file's kind, for search, and the files whose path `shown` turns down.
+    pub fn file_kinds(&self, shown: Option<&dyn Fn(&str) -> bool>) -> Result<(HashMap<i64, FileKind>, HashSet<i64>)> {
+        let mut statement = self.db.prepare("SELECT id, kind, path FROM files")?;
+        let mut rows = statement.query([])?;
+        let (mut kinds, mut hidden) = (HashMap::new(), HashSet::new());
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            if let Some(kind) = FileKind::parse(row.get_ref(1)?.as_str().unwrap_or_default()) {
                 kinds.insert(id, kind);
             }
+            if shown.is_some_and(|shown| !shown(row.get_ref(2).ok().and_then(|p| p.as_str().ok()).unwrap_or_default())) {
+                hidden.insert(id);
+            }
         }
-        Ok(kinds)
+        Ok((kinds, hidden))
     }
 }
 
@@ -540,6 +594,21 @@ mod tests {
         let found: i64 = store.db.query_row("SELECT COUNT(*) FROM fts WHERE fts MATCH 'k7q2lm'", [], |r| r.get(0)).unwrap();
         assert_eq!(found, 1);
         assert_eq!(store.files_under(&["/tmp/x".into()]).unwrap().len(), 1);
+        // Read again (by another process, say): the old segments make way, or only the ones of a step's places do.
+        for (places, left) in [(Some(1..2), 1), (Some(0..1), 0)] {
+            store.make_way(id, places.as_ref()).unwrap();
+            assert_eq!(store.counts().unwrap().segments, left);
+        }
+        // Nobody else can read it.
+        use std::os::unix::fs::PermissionsExt;
+        for file in ["index.sqlite", "index.sqlite-wal"] {
+            assert_eq!(std::fs::metadata(folder.join(file)).unwrap().permissions().mode() & 0o777, 0o600, "{file}");
+        }
+        // Not the file's fault: read again next time. Its own fault: not.
+        store.finish(id, "failed", Some("database or disk is full"), &Info::new()).unwrap();
+        assert_eq!(store.read_again_once().unwrap(), 1);
+        store.finish(id, "failed", Some("unreadable: not a PDF"), &Info::new()).unwrap();
+        assert_eq!(store.read_again_once().unwrap(), 0);
         assert_eq!(store.prune(&["/elsewhere".into()]).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&folder);
     }

@@ -39,8 +39,13 @@ const CODE_EXTENSIONS: &[&str] = &[
     "metal", "glsl", "hlsl", "wgsl", "cu", "pyi", "pyc",
 ];
 
-/// GNOME, KDE, COSMIC, Flameshot and the Mac all start their screenshots' names like this.
-const SCREENSHOT_PREFIXES: [&str; 5] = ["Screenshot", "Screen Shot", "CleanShot", "SCR-", "flameshot"];
+/// How screenshot tools start their files' names (GNOME, KDE, COSMIC, Flameshot, phones, the Mac), also where the
+/// desktop is in another language. Compared without case.
+const SCREENSHOT_PREFIXES: [&str; 18] = [
+    "screenshot", "screen shot", "screen_shot", "cleanshot", "scr-", "flameshot", "spectacle", "ksnip", "satty",
+    "swappy", "grim", "bildschirmfoto", "captura de pantalla", "captura desde", "capture d’écran", "capture d'écran",
+    "schermata", "स्क्रिनसट",
+];
 
 /// Source files code search reads.
 pub const SOURCE_EXTENSIONS: &[&str] = &[
@@ -170,6 +175,19 @@ pub fn is_secret(name: &str) -> bool {
      "htpasswd", ".htpasswd"].iter().any(|prefix| lower.starts_with(prefix))
 }
 
+/// A document that says in its name that it holds passwords or recovery codes ("wifi password.txt", "secrets.md"). It's
+/// found by its name, and what's in it is never read. A word that only starts like one ("Secretary's report") is fine.
+pub fn holds_passwords(path: &str) -> bool {
+    let name = paths::stem(path).to_lowercase();
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    is_secret(paths::file_name(path)) && !["secret", "credential"].iter().any(|start| name.starts_with(start))
+        || words.iter().any(|word| ["password", "passwords", "passwd", "passphrase", "passphrases", "credential",
+                                    "credentials", "secrets"].contains(word))
+        || name == "secret"
+        || words.windows(2).any(|pair| matches!(pair, ["recovery" | "backup", "code" | "codes" | "key" | "keys" | "phrase"]
+                                                      | ["seed", "phrase"] | ["private", "key" | "keys"]))
+}
+
 /// Why code search doesn't go into a folder, or None.
 pub fn code_skip_reason(folder: &str) -> Option<&'static str> {
     if CODE_SKIPPED_FOLDER_NAMES.contains(&paths::file_name(folder)) {
@@ -184,6 +202,10 @@ pub fn code_skip_reason(folder: &str) -> Option<&'static str> {
 
 /// MPEG-TS packets start with 0x47 every 188 bytes (or every 192 with a 4-byte timecode, as in .m2ts / AVCHD .mts).
 pub fn is_mpeg_transport_stream(path: &str) -> bool {
+    // Opening a named pipe waits for a writer that may never come.
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
     let mut bytes = [0u8; 600];
     let Ok(mut file) = std::fs::File::open(path) else { return false };
     let mut read = 0;
@@ -197,9 +219,14 @@ pub fn is_mpeg_transport_stream(path: &str) -> bool {
         || (bytes[4] == 0x47 && bytes[196] == 0x47 && bytes[388] == 0x47))
 }
 
-/// Screenshots are known by their names here.
+/// Screenshots are known by their names, or by the folder that desktops and phones keep them in.
 pub fn is_screenshot(path: &str) -> bool {
-    let name = paths::file_name(path);
+    is_named_as_screenshot(path) || paths::file_name(paths::parent(path)).eq_ignore_ascii_case("screenshots")
+}
+
+/// Known by its name alone: inside a code project, where a "screenshots" folder holds a README's pictures.
+pub fn is_named_as_screenshot(path: &str) -> bool {
+    let name = paths::file_name(path).to_lowercase();
     SCREENSHOT_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
@@ -221,6 +248,20 @@ pub fn skip_reason(folder: &str, home: &str, excluded: &[String]) -> Option<&'st
     None
 }
 
+/// The desktop's own folders (Downloads, Documents, Pictures…), as ~/.config/user-dirs.dirs names them, else by their
+/// usual names: a stray requirements.txt in one doesn't make it a code project.
+pub fn desktop_folders(home: &str) -> HashSet<String> {
+    let mut folders: HashSet<String> = ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"].iter()
+        .map(|name| format!("{home}/{name}")).collect();
+    folders.insert(home.to_string());
+    let config = std::env::var("XDG_CONFIG_HOME").ok().filter(|c| !c.is_empty()).unwrap_or_else(|| format!("{home}/.config"));
+    for line in std::fs::read_to_string(format!("{config}/user-dirs.dirs")).unwrap_or_default().lines() {
+        let Some((_, value)) = line.trim().split_once('=').filter(|(key, _)| key.starts_with("XDG_")) else { continue };
+        folders.insert(value.trim_matches('"').replace("$HOME", home).trim_end_matches('/').to_string());
+    }
+    folders
+}
+
 pub fn is_project_root(folder: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(folder) else { return false };
     let names: HashSet<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -228,16 +269,29 @@ pub fn is_project_root(folder: &str) -> bool {
         || names.iter().any(|name| ["xcodeproj", "xcworkspace"].contains(&paths::extension(name).as_str()))
 }
 
-const CAMERA_PREFIXES: [&str; 10] = ["img", "dsc", "pxl", "mvimg", "vid", "gopr", "dji", "photo", "whatsapp", "screenshot"];
+const CAMERA_PREFIXES: [&str; 16] = ["img", "dsc", "pxl", "mvimg", "vid", "gopr", "dji", "photo", "whatsapp", "screenshot",
+                                     "sam_", "cimg", "imag", "pict", "dcim", "scan"];
 
 static HEX_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{8,}([-_][0-9a-f]{4,})*$").unwrap());
 static NUMBERED_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z]{0,16}[-_. ]?\d{3,}([-_.]\d+)*$").unwrap());
 
-/// Machine-made names like "clip_000123", "frame-0042" or "3f9a1c0e-…", but not camera names like "IMG_1234".
+/// Cameras that number their files with few letters: "P1010012" (Panasonic, Olympus), "GH010123" (GoPro), "MVI_0042"
+/// (Canon), "100_1234" (Kodak).
+static CAMERA_NUMBER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(p\d{7}|g[hxplsr]\d{6}|mvi_\d{4}|\d{3}_\d{4})$").unwrap());
+
+/// A date in a name, as phones and cameras write it: "20240612_183012" (Samsung), "signal-2024-06-12-183012".
+static DATED_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(^|\D)(19|20)\d\d[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(\D|$)").unwrap()
+});
+
+/// Machine-made names like "clip_000123", "frame-0042" or "3f9a1c0e-…", but not camera names like "IMG_1234" or
+/// "20240612_183012".
 pub fn looks_machine_named(stem: &str) -> bool {
     let name = stem.to_lowercase();
-    if CAMERA_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
+    if CAMERA_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || DATED_NAME.is_match(&name)
+        || CAMERA_NUMBER.is_match(&name) {
         return false;
     }
     HEX_NAME.is_match(&name) || NUMBERED_NAME.is_match(&name)
@@ -297,10 +351,45 @@ mod tests {
     }
 
     #[test]
+    fn knows_password_documents_by_name() {
+        for name in ["passwords.txt", "Wifi password.txt", "secrets.md", "credentials.txt", "google-backup-codes.txt",
+                     "secret.txt", "htpasswd.txt"] {
+            assert!(holds_passwords(&format!("/a/{name}")), "{name}");
+        }
+        for name in ["Secretary report.txt", "Secret Garden.pdf", "budget.txt", "backup plan.md", "passport.pdf"] {
+            assert!(!holds_passwords(&format!("/a/{name}")), "{name}");
+        }
+    }
+
+    #[test]
+    fn knows_screenshots() {
+        for path in ["/p/screenshot_20240612.png", "/p/Bildschirmfoto vom 2026-01-01.png", "/p/Screenshots/a.png"] {
+            assert!(is_screenshot(path), "{path}");
+        }
+        assert!(!is_screenshot("/p/holiday.jpg") && !is_named_as_screenshot("/repo/screenshots/a.png"));
+    }
+
+    #[test]
+    fn never_waits_on_a_named_pipe() {
+        let pipe = std::env::temp_dir().join(format!("spotlite-pipe-{}.ts", std::process::id()));
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert!(!is_mpeg_transport_stream(&pipe.display().to_string()));
+        std::fs::remove_file(&pipe).unwrap();
+    }
+
+    #[test]
     fn spots_machine_names_and_selection() {
         assert!(looks_machine_named("clip_000123"));
         assert!(looks_machine_named("3f9a1c0e-1234"));
         assert!(!looks_machine_named("IMG_1234"));
+        // Samsung's, Signal's and an old Samsung camera's; a number that isn't a date still counts.
+        assert!(!looks_machine_named("20240612_183012"));
+        assert!(!looks_machine_named("signal-2024-06-12-183012"));
+        assert!(!looks_machine_named("SAM_0042"));
+        assert!(looks_machine_named("20249912_183012"));
+        for name in ["P1010012", "GH010123", "MVI_0042", "100_1234", "Scan_0007"] {
+            assert!(!looks_machine_named(name), "{name}");
+        }
         let folders = vec!["/h/Downloads".to_string(), "/h/Downloads/Media/Courses".to_string()];
         let skipped = vec!["/h/Downloads/Media".to_string()];
         assert!(is_searched("/h/Downloads/a.pdf", &folders, &skipped));

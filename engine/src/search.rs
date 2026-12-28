@@ -30,6 +30,8 @@ pub struct Hit {
     pub loc: Option<f64>,
     pub loc_end: Option<f64>,
     pub excerpt: Option<String>,
+    /// The words found are marked « » in the excerpt (else a « there is the text's own).
+    pub marked: bool,
     pub modified: f64,
     pub size: i64,
     pub info: Info,
@@ -56,6 +58,7 @@ impl Hit {
         }
         if let Some(excerpt) = &self.excerpt {
             row["excerpt"] = excerpt.clone().into();
+            row["marked"] = self.marked.into();
         }
         row
     }
@@ -65,8 +68,17 @@ impl Hit {
 pub const WORD_WEIGHT: f64 = 2.0;
 pub const CODE_WORD_WEIGHT: f64 = 1.0;
 
+/// Whether a file at this path is searched (the folders chosen now).
+pub type Shown = Box<dyn Fn(&str) -> bool + Send>;
+
 pub struct Searcher {
     pub store: Store,
+    shown: Option<Shown>,
+    /// Files in the index that aren't searched now. Left out before the best are picked: after it, a folder taken out
+    /// of the app took their places and nothing was found.
+    hidden: HashSet<i64>,
+    /// Only files that are there now (not on an unplugged drive, not just deleted).
+    pub only_existing: bool,
     /// rows × 768 float16, row-major.
     halves: Vec<f16>,
     row_file: Vec<i64>,
@@ -82,11 +94,17 @@ pub struct Searcher {
 
 impl Searcher {
     pub fn new(store: Store, load_vectors: bool) -> Result<Searcher> {
-        let mut searcher = Searcher { store, halves: vec![], row_file: vec![], row_segment: vec![], row_modality: vec![],
+        let mut searcher = Searcher { store, shown: None, hidden: HashSet::new(), only_existing: false, halves: vec![], row_file: vec![], row_segment: vec![], row_modality: vec![],
                                       row_sets_scale: vec![], file_kind: HashMap::new(), vector_source: None,
                                       vectors_loaded: false };
         if load_vectors { searcher.reload()? } else { searcher.reload_files()? }
         Ok(searcher)
+    }
+
+    /// The files searched from now on.
+    pub fn show(&mut self, shown: Option<Shown>) -> Result<()> {
+        self.shown = shown;
+        self.reload_files()
     }
 
     pub fn vector_count(&self) -> usize {
@@ -94,7 +112,7 @@ impl Searcher {
     }
 
     fn reload_files(&mut self) -> Result<()> {
-        self.file_kind = self.store.file_kinds()?;
+        (self.file_kind, self.hidden) = self.store.file_kinds(self.shown.as_ref().map(|shown| shown as &dyn Fn(&str) -> bool))?;
         self.vector_source = self.store.meta("vector_source")?;
         Ok(())
     }
@@ -176,7 +194,8 @@ impl Searcher {
         if query_vector.is_some() && !self.vectors_loaded {
             self.reload()?;
         }
-        let allowed = |file: i64| kinds.is_none_or(|kinds| self.file_kind.get(&file).is_some_and(|k| kinds.contains(k)));
+        let allowed = |file: i64| !self.hidden.contains(&file)
+            && kinds.is_none_or(|kinds| self.file_kind.get(&file).is_some_and(|k| kinds.contains(k)));
 
         // Meaning: score every vector on this query's scale, keep each file's best segment.
         let mut best: HashMap<i64, (f64, f64, usize)> = HashMap::new();   // z, cosine, row
@@ -225,25 +244,36 @@ impl Searcher {
             // Ranked first, quoted after: snippet() is the costly part, and only the files kept need one (it was most
             // of a search's time, 6–28 ms of 8–31, when computed for every match before the ranking cut).
             let query = patterns.join(" OR ");
-            let mut statement = self.store.db.prepare_cached(
-                "SELECT s.file, s.id FROM fts JOIN segments s ON s.id = fts.rowid WHERE fts MATCH ? \
-                 ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000")?;
+            // The kinds asked for go in the query, and with files left out there's no limit: the first thousand
+            // matches could all be others.
+            let of_kinds = kinds.map_or(String::new(), |kinds| format!(
+                "AND s.file IN (SELECT id FROM files WHERE kind IN ({}))",
+                kinds.iter().map(|kind| format!("'{}'", kind.name())).collect::<Vec<_>>().join(",")));
+            let mut statement = self.store.db.prepare_cached(&format!(
+                "SELECT s.file, s.id FROM fts JOIN segments s ON s.id = fts.rowid WHERE fts MATCH ? {of_kinds} \
+                 ORDER BY bm25(fts, 3.0, 1.0) LIMIT {}", if self.hidden.is_empty() { 1000 } else { -1 }))?;
             let mut rows = statement.query([&query])?;
             while let Some(row) = rows.next()? {
                 let file: i64 = row.get(0)?;
-                if words.len() >= 100 || !allowed(file) || !seen.insert(file) {
+                if words.len() >= 100 {
+                    break;
+                }
+                if !allowed(file) || !seen.insert(file) {
                     continue;
                 }
                 words.push((file, row.get(1)?, None));
             }
             drop(rows);
             let mut quote = self.store.db.prepare_cached(
-                "SELECT snippet(fts, 1, '«', '»', '…', 12), original FROM fts WHERE fts MATCH ? AND rowid = ?")?;
+                "SELECT snippet(fts, 1, char(57344), char(57345), '…', 12), original FROM fts WHERE fts MATCH ? AND rowid = ?")?;
             for (_, segment, snippet) in words.iter_mut() {
                 let (marked, original): (Option<String>, Option<String>) =
                     quote.query_row(rusqlite::params![&query, *segment], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 // Text that normalizing changed is quoted as it's written.
-                *snippet = original.and_then(|o| text::snippet(&o, &terms, 12)).or(marked);
+                // « » mark the words found, so the text's own («bonjour») are shown as “ ”.
+                let own_quotes = |text: &str| text.replace('«', "“").replace('»', "”");
+                *snippet = original.and_then(|o| text::snippet(&own_quotes(&o), &terms, 12))
+                    .or(marked.map(|m| own_quotes(&m).replace('\u{E000}', "«").replace('\u{E001}', "»")));
             }
             if !words.is_empty() {
                 let files = words.iter().map(|w| w.0.to_string()).collect::<Vec<_>>().join(",");
@@ -346,7 +376,10 @@ impl Searcher {
             word_rank.entry(file).or_insert((rank + 1, segment, snippet));
         }
         let mut hits = vec![];
-        for (file, score) in scored.into_iter().take(limit) {
+        for (file, score) in scored {
+            if hits.len() >= limit {
+                break;
+            }
             let rank = hits.len();
             let semantic = best.get(&file).copied();
             let keyword = word_rank.get(&file);
@@ -371,6 +404,9 @@ impl Searcher {
             let (path, kind, modified, size, info): (String, String, f64, i64, Option<String>) = self.store.db.prepare_cached(
                 "SELECT path, kind, mtime, size, info FROM files WHERE id = ?")?.query_row([file],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
+            if self.only_existing && !std::path::Path::new(&path).exists() {
+                continue;
+            }
             let (segment, loc, loc_end, stored_excerpt): (String, Option<f64>, Option<f64>, Option<String>) =
                 self.store.db.prepare_cached("SELECT kind, loc, loc_end, excerpt FROM segments WHERE id = ?")?.query_row([segment_id],
                                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
@@ -388,7 +424,9 @@ impl Searcher {
                     }
                 }
             }
+            let marked = snippet.is_some();
             hits.push(Hit {
+                marked,
                 path, kind: FileKind::parse(&kind).unwrap_or(FileKind::Doc), score, z: semantic.map(|s| s.0),
                 cosine: semantic.map(|s| s.1), keyword_rank: keyword.map(|k| k.0), segment: SegmentKind::parse(&segment),
                 segment_id, loc, loc_end, excerpt: snippet.or(stored_excerpt), modified, size,
@@ -440,7 +478,18 @@ impl Searcher {
             .optional()?)
     }
 
-    /// Whether keyword search finds `pattern` in any file.
+    /// What to show of a hit: its segment's text, and for a file found by its name, the start of what's in it (a name's
+    /// own text is its folders, for keyword search).
+    pub fn text_of_hit(&self, segment: i64) -> Result<Option<String>> {
+        let named: Option<i64> = self.store.db.prepare_cached("SELECT file FROM segments WHERE id = ? AND kind = 'name'")?
+            .query_row([segment], |row| row.get(0)).optional()?;
+        let Some(file) = named else { return self.text_of_segment(segment) };
+        let first: Option<i64> = self.store.db.prepare_cached(
+            "SELECT id FROM segments WHERE file = ? AND kind != 'name' ORDER BY loc, id LIMIT 1")?
+            .query_row([file], |row| row.get(0)).optional()?;
+        first.map_or(Ok(None), |first| self.text_of_segment(first))
+    }
+
     /// The word as two that are in the index next to each other ("spider man" for "spiderman"), as an FTS5 phrase.
     fn as_two_words(&self, word: &str) -> Result<Option<String>> {
         let letters: Vec<char> = word.chars().collect();
@@ -463,6 +512,7 @@ impl Searcher {
             .query_row([pattern], |row| row.get(0))?)
     }
 
+    /// Whether keyword search finds `pattern` in any file.
     fn is_indexed(&self, pattern: &str) -> Result<bool> {
         Ok(self.store.db.prepare_cached("SELECT 1 FROM fts WHERE fts MATCH ? LIMIT 1")?.query_row([pattern], |_| Ok(())).optional()?
             .is_some())
@@ -483,7 +533,42 @@ fn dot(a: &[f32; DIMENSION], b: &[f32]) -> f32 {
 /// This query's meaning scores: each vector's cosine similarity minus the average of its modality, in standard
 /// deviations of all of them together. The scale comes from the vectors in `sets_scale` (the later pages of long
 /// files are scored on it but don't move it).
+///
+/// With few vectors one that stands out pulls the average and the deviation along with it: of five, none can be more
+/// than 1.8 deviations out, and nothing ever matched by meaning in a small folder. Then each is measured against the
+/// others of its kind instead.
 pub fn meaning(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> Vec<f64> {
+    let mut out = meaning_of_many(scores, modality, sets_scale);
+    let counts = |row: usize| sets_scale.is_none_or(|s| s[row]);
+    let scale: Vec<usize> = (0..scores.len()).filter(|&row| counts(row)).collect();
+    if scale.len() >= FEW {
+        return out;
+    }
+    for row in 0..scores.len() {
+        let mut others: Vec<f64> = scale.iter().filter(|&&other| other != row && modality[other] == modality[row])
+            .map(|&other| scores[other] as f64).collect();
+        if others.is_empty() {
+            continue;   // nothing to measure it against
+        }
+        // Of very few, two that match hide each other: the lower half stands for what doesn't match.
+        let mut least_deviation = 0.05;
+        if others.len() < 8 {
+            others.sort_by(f64::total_cmp);
+            others.truncate(others.len().div_ceil(2));
+            least_deviation = 0.06;
+        }
+        let mean = others.iter().sum::<f64>() / others.len() as f64;
+        let deviation = (others.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / others.len() as f64).sqrt();
+        out[row] = (scores[row] as f64 - mean) / deviation.max(least_deviation);
+    }
+    out
+}
+
+/// Under this many vectors one that stands out can hardly pass the gate (of six at most 2.04 deviations out, of ten
+/// 2.85). From here on the scale is the one the project's searches were tuned with.
+const FEW: usize = 10;
+
+fn meaning_of_many(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> Vec<f64> {
     let counts = |row: usize| sets_scale.is_none_or(|s| s[row]);
     let means = modality_means(scores, modality, sets_scale);
     let centered: Vec<f64> = scores.iter().zip(modality).map(|(&s, m)| s as f64 - means[m]).collect();
@@ -641,5 +726,48 @@ mod tests {
         scores[7] = 0.6;
         let z = meaning(&scores, &[Modality::Text; 40], None);
         assert!(z[7] > 5.0 && z[0] < 0.5);
+        // In a small folder too: one or two of a few, and nothing when none is about it.
+        let few = |scores: &[f32]| meaning(scores, &vec![Modality::Text; scores.len()], None);
+        assert!(few(&[0.6, 0.3, 0.28])[0] > 2.0 && few(&[0.6, 0.3, 0.28])[1] < 2.0);
+        assert!(few(&[0.6, 0.58, 0.3]).iter().take(2).all(|z| *z > 2.0));
+        assert!(few(&[0.31, 0.28, 0.3, 0.27, 0.33]).iter().all(|z| *z < 2.0));
+        assert!(few(&[0.4]).iter().all(|z| *z < 2.0));
+        // From ten on, nothing changes: a sound that has nothing to do with it isn't let in or kept out differently.
+        let scores: Vec<f32> = (0..24).map(|i| 0.3 + 0.01 * (i % 7) as f32 + if i == 3 { 0.2 } else { 0.0 }).collect();
+        let kinds: Vec<Modality> = (0..24).map(|i| if i < 14 { Modality::Text } else { Modality::Image }).collect();
+        assert_eq!(meaning(&scores, &kinds, None), meaning_of_many(&scores, &kinds, None));
+    }
+
+    #[test]
+    fn what_isnt_searched_takes_no_places() {
+        use crate::store::{Candidate, MAIN_FILE};
+        let folder = std::env::temp_dir().join(format!("spotlite-search-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let store = Store::open(&folder, MAIN_FILE).unwrap();
+        let add = |path: String, kind: FileKind, text: &str| {
+            let id = store.insert(&Candidate { path, kind, size: 1, mtime: 1.0, inode: 1, device: 1 }).unwrap();
+            store.add_segment(id, SegmentKind::Page, Modality::Text, Some(1.0), None, None, Some(text), None).unwrap();
+        };
+        for i in 0..1100 {
+            add(format!("/old/{i}.txt"), FileKind::Doc, "budget budget budget");
+        }
+        add("/new/plan.pdf".into(), FileKind::Pdf, "the «annual» budget and many other words that make this a long page");
+        let mut searcher = Searcher::new(store, false).unwrap();
+        // The kind asked for, past a thousand better matches of another.
+        let hits = searcher.search("budget", None, Some(&BTreeSet::from([FileKind::Pdf])), 5, 2.0, None, false).unwrap();
+        assert_eq!(hits.len(), 1);
+        // Marks are the words found; the text's own quotes aren't.
+        let excerpt = hits[0].excerpt.as_deref().unwrap();
+        assert!(hits[0].marked && excerpt.contains("“annual” «budget»"), "{excerpt}");
+        // Found by its name: its text is shown, not its folders'.
+        let named = searcher.search("plan", None, None, 1, 2.0, None, false).unwrap();
+        assert_eq!(named[0].segment, SegmentKind::Name);
+        assert!(searcher.text_of_hit(named[0].segment_id).unwrap().unwrap().starts_with("the «annual»"));
+        // A folder that isn't searched any more, and only files that are there.
+        searcher.show(Some(Box::new(|path| path.starts_with("/new/")))).unwrap();
+        assert_eq!(searcher.search("budget", None, None, 5, 2.0, None, false).unwrap()[0].path, "/new/plan.pdf");
+        searcher.only_existing = true;
+        assert!(searcher.search("budget", None, None, 5, 2.0, None, false).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

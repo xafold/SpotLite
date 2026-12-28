@@ -32,7 +32,10 @@ impl From<&str> for Error {
 
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Error {
-        error.to_string().into()
+        // A full disk or a locked database isn't the file's fault: the run stops and its files stay pending (they were
+        // marked as unreadable, for good). A broken constraint is about one file (it was removed meanwhile).
+        let fatal = error.sqlite_error_code() != Some(rusqlite::ErrorCode::ConstraintViolation);
+        Error { message: error.to_string(), fatal }
     }
 }
 

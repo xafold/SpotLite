@@ -89,6 +89,9 @@ mod linux {
 
     /// Opens `hit` in its default app, at its place when the app can be told. False: no app for it.
     pub fn open(hit: &Hit) -> Result<bool, String> {
+        if !Path::new(&hit.path).exists() {
+            return Err(format!("{} isn't there any more", hit.path));
+        }
         let Some((name, exec)) = app_for(&hit.path) else { return Ok(false) };
         let Some((argv, told)) = command(&exec, &hit.path, place(hit).as_ref()) else { return Ok(false) };
         eprintln!("open: {} in {name}{}: {argv:?}", hit.path, if told { " at its place" } else { "" });
@@ -124,7 +127,8 @@ mod linux {
         gio::AppInfo::default_for_uri_scheme("https").map(|app| app.name().to_string())
     }
 
-    /// The default app for the file: its name and its desktop entry's command line.
+    /// The default app for the file: its name and its desktop entry's command line. None for one that runs in a
+    /// terminal (vim, nano, micro): started by itself it has nowhere to show, and the system's opener finds it one.
     fn app_for(path: &str) -> Option<(String, String)> {
         let mut head = Vec::new();
         if let Ok(file) = std::fs::File::open(path) {
@@ -132,7 +136,15 @@ mod linux {
         }
         let (kind, _) = gio::content_type_guess(Some(Path::new(path)), &head);
         let app = gio::AppInfo::default_for_type(&kind, false)?;
+        if needs_terminal(&app) {
+            return None;
+        }
         Some((app.name().to_string(), app.commandline()?.to_string_lossy().into_owned()))
+    }
+
+    fn needs_terminal(app: &gio::AppInfo) -> bool {
+        use gtk::glib::prelude::Cast;
+        app.downcast_ref::<gio::DesktopAppInfo>().is_some_and(|entry| entry.boolean("Terminal"))
     }
 
     /// The desktop entry's command line as words, without its field codes (%U and the like, and flatpak's @@).
@@ -145,9 +157,14 @@ mod linux {
         (!argv.is_empty()).then_some(argv)
     }
 
-    /// The program the command line runs: "evince" for /usr/bin/evince, and for a flatpak, its --command.
+    /// The program the command line runs: "evince" for /usr/bin/evince, "code" for a snap's
+    /// `env BAMF_DESKTOP_FILE_HINT=… /snap/bin/code`, and for a flatpak, its --command.
     fn program(argv: &[String]) -> String {
         let base = |word: &str| word.rsplit('/').next().unwrap_or(word).to_lowercase();
+        if base(&argv[0]) == "env" {
+            let run = argv[1..].iter().position(|word| !word.contains('=') && !word.starts_with('-'));
+            return run.map(|at| program(&argv[1 + at..])).unwrap_or_default();
+        }
         if base(&argv[0]) == "flatpak" {
             return argv.iter().find_map(|word| word.strip_prefix("--command=")).map(base).unwrap_or_default();
         }
@@ -159,7 +176,9 @@ mod linux {
     pub fn command(exec: &str, path: &str, place: Option<&Place>) -> Option<(Vec<String>, bool)> {
         let mut argv = words(exec)?;
         let name = program(&argv);
-        let is = |names: &[&str]| names.iter().any(|start| name.starts_with(start));
+        // The name itself or a variant ("code-insiders", "zathura.sh"); "codeblocks" is another program than "code".
+        let is = |names: &[&str]| names.iter().any(|start| name.strip_prefix(start)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric())));
         let mut target = path.to_string();
         let mut options: Vec<String> = Vec::new();
         let told = match place {
@@ -208,7 +227,7 @@ mod linux {
                 options.extend(["--line".to_string(), line.to_string()]);
                 true
             }
-            Some(Place::Line(line)) if is(&["zed", "subl", "sublime_text"]) => {
+            Some(Place::Line(line)) if is(&["zed", "zeditor", "subl", "sublime_text"]) => {
                 target = format!("{path}:{line}");
                 true
             }
@@ -286,10 +305,27 @@ mod linux {
                        "mpv | --player-operation-mode=pseudo-gui | --start=6 | -- | /home/u/A b.pdf");
             assert_eq!(run("/usr/share/code/code %F", Some(Place::Line(40))).0, "/usr/share/code/code | -g | /home/u/A b.pdf:40");
             assert_eq!(run("gedit %U", Some(Place::Line(40))).0, "gedit | +40 | /home/u/A b.pdf");
+            assert_eq!(run("env BAMF_DESKTOP_FILE_HINT=/x/code_code.desktop /snap/bin/code --force-user-env %F",
+                           Some(Place::Line(40))).0,
+                       "env | BAMF_DESKTOP_FILE_HINT=/x/code_code.desktop | /snap/bin/code | --force-user-env | -g | /home/u/A b.pdf:40");
+            assert_eq!(run("code-insiders %F", Some(Place::Line(4))).0, "code-insiders | -g | /home/u/A b.pdf:4");
             // Apps that can't be told: the file, from the start.
+            assert_eq!(run("codeblocks %F", Some(Place::Line(40))), ("codeblocks | /home/u/A b.pdf".into(), false));
             assert_eq!(run("cosmic-edit %F", Some(Place::Line(40))), ("cosmic-edit | /home/u/A b.pdf".into(), false));
             assert_eq!(run("totem %U", Some(Place::Moment(30.0))), ("totem | /home/u/A b.pdf".into(), false));
             assert_eq!(run("libreoffice --writer %U", None), ("libreoffice | --writer | /home/u/A b.pdf".into(), false));
+        }
+
+        #[test]
+        fn a_terminal_editor_is_left_to_the_systems_opener() {
+            use gtk::glib::prelude::Cast;
+            let file = std::env::temp_dir().join(format!("spotlite-vim-{}.desktop", std::process::id()));
+            for (terminal, expected) in [("true", true), ("false", false)] {
+                std::fs::write(&file, format!("[Desktop Entry]\nType=Application\nName=Vi\nExec=sh %F\nTerminal={terminal}\n")).unwrap();
+                let app = gio::DesktopAppInfo::from_filename(&file).unwrap();
+                assert_eq!(needs_terminal(app.upcast_ref()), expected);
+            }
+            std::fs::remove_file(&file).unwrap();
         }
 
         #[test]

@@ -71,6 +71,9 @@ SpotLite runs on x86-64 Linux with a Wayland or X11 desktop. It is tested on Pop
    ./spotlite-0.1.0-linux-x86_64/install.sh
    ```
 
+   If you used DigUp for Linux before, `install.sh --from-digup` moves its index, model and settings into SpotLite and
+   removes it. Without that, DigUp stays as it is.
+
 4. SpotLite starts in the tray and asks which folders to search. The first start downloads the model (about 865 MB,
    checked against its SHA-256), then indexes in the background.
 
@@ -160,7 +163,9 @@ For Claude Code, copy [`SKILL.md`](skills/spotlite/SKILL.md) (also in the releas
 
 ### Where SpotLite keeps its files
 
-Your files and the index stay on your computer. SpotLite uploads none of them.
+Your files and the index stay on your computer. SpotLite uploads none of them, and only you can read the index. A
+document whose name says it holds passwords (`passwords.txt`, `backup codes.pdf`) is found by its name; what's in it is
+never read.
 
 | What | Where |
 |---|---|

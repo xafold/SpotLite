@@ -53,6 +53,7 @@ Options:
   --exclude DIR        don't index this folder (repeatable)
   --exclude-ext EXT    don't index files with this extension (repeatable, or comma-separated: \"heic,txt\")
   --reindex            drop vectors and embed everything again
+  --                   words or folders follow, also ones that start with a dash
 
 The model: EmbeddingGemma 2 on llama.cpp (Vulkan or CUDA when built so, else the CPU; the CPU also when the GPU
 has no room for it, or with SPOTLITE_CPU=1), from $SPOTLITE_MODELS (only there, when set), else
@@ -75,6 +76,10 @@ struct Arguments {
 
 const VALUED: [&str; 11] = ["--index", "--limit", "--kind", "-n", "--new-limit", "--linger", "--encoder-idle", "--to",
                             "--memory-limit", "--time-limit", "--zgate"];
+const NUMBERS: [&str; 8] = ["--limit", "-n", "--new-limit", "--linger", "--encoder-idle", "--memory-limit", "--time-limit",
+                            "--zgate"];
+const FLAGS: [&str; 10] = ["--code", "--include-code", "--include-datasets", "--reindex", "--json", "--text", "--backfill",
+                           "--prune", "--help", "-h"];
 const REPEATED: [&str; 4] = ["--exclude", "--exclude-ext", "--code-root", "--code-exclude"];
 
 impl Arguments {
@@ -83,8 +88,15 @@ impl Arguments {
         let mut index = 0;
         while index < raw.len() {
             let argument = &raw[index];
+            if argument == "--" {   // what follows is words, whatever it starts with
+                args.positional.extend(raw[index + 1..].iter().cloned());
+                break;
+            }
             if VALUED.contains(&argument.as_str()) || REPEATED.contains(&argument.as_str()) {
                 let value = raw.get(index + 1).ok_or_else(|| format!("{argument} needs a value"))?.clone();
+                if NUMBERS.contains(&argument.as_str()) && value.parse::<f64>().is_err() {
+                    return Err(format!("{argument} takes a number, not {value}").into());
+                }
                 if REPEATED.contains(&argument.as_str()) {
                     args.lists.entry(argument.clone()).or_default().push(value);
                 } else {
@@ -92,6 +104,11 @@ impl Arguments {
                 }
                 index += 2;
             } else if argument.starts_with("--") || argument == "-h" {
+                // Passed over, a mistyped --exclude indexed the folder it was meant to leave out.
+                if !FLAGS.contains(&argument.as_str()) {
+                    return Err(format!("unknown option {argument} (see spotlite --help; put -- before words that start with --)")
+                        .into());
+                }
                 args.flags.insert(argument.clone());
                 index += 1;
             } else {
@@ -292,6 +309,7 @@ fn estimate(args: &Arguments) -> Result<()> {
 }
 
 fn index(args: &Arguments) -> Result<()> {
+    let folders = args.folders()?;   // before --reindex empties anything
     let store = args.store()?;
     if args.flags.contains("--reindex") {
         store.reset_all()?;
@@ -304,7 +322,6 @@ fn index(args: &Arguments) -> Result<()> {
     indexer.costs_folder = Some(index_folder.clone());
     indexer.check_model()?;
     let mut model = indexer::Model::new(Some(index_folder.join("worker.log")));
-    let folders = args.folders()?;
     let sync = indexer.sync(&folders)?;
     println!("index: {}", paths::tilde(&indexer.store.file.display().to_string()));
     println!("sync: {} new · {} changed · {} moved · {} removed · {} unchanged", sync.added, sync.changed, sync.moved,
@@ -364,7 +381,7 @@ fn search_command(args: &Arguments) -> Result<()> {
     let searched = encoded.elapsed();
     // --text: the matched part's whole text, for whoever reads the results next (a person, or an agent).
     let texts: Vec<Option<String>> = if args.flags.contains("--text") {
-        hits.iter().map(|hit| searcher.text_of_segment(hit.segment_id)).collect::<Result<_>>()?
+        hits.iter().map(|hit| searcher.text_of_hit(hit.segment_id)).collect::<Result<_>>()?
     } else {
         vec![None; hits.len()]
     };
@@ -449,6 +466,18 @@ fn index_service(args: &Arguments) -> Result<i32> {
     Ok(service.serve())
 }
 
+/// Output that nobody reads any more (`spotlite search … | head -1`) ends a command quietly, as it ends other programs;
+/// Rust otherwise ignores the signal and panics on the next line. Not for the helpers, whose shell may go first.
+fn end_with_the_pipe() {
+    unsafe extern "C" {
+        fn signal(signal: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    // SAFETY: called before any thread starts; the default action is what the process would have had.
+    unsafe { signal(SIGPIPE, SIG_DFL) };
+}
+
 /// A helper ends when the shell that started it does (it may be busy and not reading its stdin).
 fn watch_parent() {
     let parent = std::os::unix::process::parent_id();
@@ -458,6 +487,7 @@ fn watch_parent() {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
         if std::os::unix::process::parent_id() != parent {
+            indexer::SUSPECTS.lock().unwrap().absolve();
             std::process::exit(0);
         }
     });
@@ -469,7 +499,18 @@ fn main() {
         println!("{USAGE}");
         return;
     };
+    if ["-V", "--version", "version"].contains(&command.as_str()) {
+        println!("spotlite {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if ["search", "status", "index", "estimate"].contains(&command.as_str()) {
+        end_with_the_pipe();
+    }
     let result = Arguments::parse(&raw[1..]).and_then(|args| {
+        if args.flags.contains("--help") || args.flags.contains("-h") {
+            println!("{USAGE}");
+            return Ok(0);
+        }
         if ["index-service", "search-service", "download-model"].contains(&command.as_str())
             || (command == "estimate" && args.flags.contains("--json")) {
             watch_parent();
@@ -501,5 +542,22 @@ fn main() {
             eprintln!("error: {error}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Result<Arguments> {
+        Arguments::parse(&line.split(' ').map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn refuses_options_it_doesnt_know() {
+        assert!(parse("--exlcude /home/u/Private /home/u").err().unwrap().message.contains("--exlcude"));
+        assert!(parse("budget -n many").is_err());
+        assert_eq!(parse("budget -n 5 --json").unwrap().number::<usize>("-n"), Some(5));
+        assert_eq!(parse("-- git commit --amend").unwrap().positional, ["git", "commit", "--amend"]);
     }
 }

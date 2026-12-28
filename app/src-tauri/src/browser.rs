@@ -217,13 +217,23 @@ pub fn hide_in_panel() {
     });
 }
 
-/// The page the panel's web view is on, while it shows.
+/// The page the panel's web view is on, while it shows. None when it's on none (Google can't be reached).
 pub fn panel_url() -> Option<String> {
     PANEL.with(|panel| {
         let panel = panel.borrow();
         let view = panel.as_ref()?.view.as_ref().filter(|view| view.is_visible())?;
-        view.uri().map(String::from)
+        view.uri().as_deref().and_then(page)
     })
+}
+
+/// Whether the panel's web view shows, whatever it's on.
+pub fn panel_shows() -> bool {
+    PANEL.with(|panel| panel.borrow().as_ref().and_then(|panel| panel.view.as_ref()).is_some_and(|view| view.is_visible()))
+}
+
+/// A page's address. A view that couldn't load anything has "" or "about:blank", which would open an empty browser.
+fn page(uri: &str) -> Option<String> {
+    (uri.starts_with("https://") || uri.starts_with("http://")).then(|| uri.to_string())
 }
 
 /// The system's languages as web pages name them: "en_US.UTF-8", "en_US", "en", "C" → "en-US", "en".
@@ -259,6 +269,8 @@ mod tests {
         assert_eq!(super::target("wikipedia.org"), "https://wikipedia.org");
         assert!(super::target("best hiking trails").starts_with("https://www.google.com/search?q=best+hiking+trails"));
         assert!(super::target("node.js tutorial").starts_with("https://www.google.com/search?q=node.js+tutorial"));
+        assert_eq!(super::page("https://example.com/a").as_deref(), Some("https://example.com/a"));
+        assert!(super::page("").is_none() && super::page("about:blank").is_none());
         let locales = ["en_US.UTF-8", "en_US", "en.UTF-8", "en", "C"].map(String::from);
         assert_eq!(super::languages(&locales), ["en-US", "en"]);
     }
