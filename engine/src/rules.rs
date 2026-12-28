@@ -276,6 +276,11 @@ static HEX_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{8,}([
 static NUMBERED_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z]{0,16}[-_. ]?\d{3,}([-_.]\d+)*$").unwrap());
 
+/// Cameras that number their files with few letters: "P1010012" (Panasonic, Olympus), "GH010123" (GoPro), "MVI_0042"
+/// (Canon), "100_1234" (Kodak).
+static CAMERA_NUMBER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(p\d{7}|g[hxplsr]\d{6}|mvi_\d{4}|\d{3}_\d{4})$").unwrap());
+
 /// A date in a name, as phones and cameras write it: "20240612_183012" (Samsung), "signal-2024-06-12-183012".
 static DATED_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(^|\D)(19|20)\d\d[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(\D|$)").unwrap()
@@ -285,7 +290,8 @@ static DATED_NAME: LazyLock<Regex> = LazyLock::new(|| {
 /// "20240612_183012".
 pub fn looks_machine_named(stem: &str) -> bool {
     let name = stem.to_lowercase();
-    if CAMERA_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || DATED_NAME.is_match(&name) {
+    if CAMERA_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || DATED_NAME.is_match(&name)
+        || CAMERA_NUMBER.is_match(&name) {
         return false;
     }
     HEX_NAME.is_match(&name) || NUMBERED_NAME.is_match(&name)
@@ -381,6 +387,9 @@ mod tests {
         assert!(!looks_machine_named("signal-2024-06-12-183012"));
         assert!(!looks_machine_named("SAM_0042"));
         assert!(looks_machine_named("20249912_183012"));
+        for name in ["P1010012", "GH010123", "MVI_0042", "100_1234", "Scan_0007"] {
+            assert!(!looks_machine_named(name), "{name}");
+        }
         let folders = vec!["/h/Downloads".to_string(), "/h/Downloads/Media/Courses".to_string()];
         let skipped = vec!["/h/Downloads/Media".to_string()];
         assert!(is_searched("/h/Downloads/a.pdf", &folders, &skipped));
