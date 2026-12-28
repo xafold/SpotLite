@@ -564,8 +564,9 @@ pub fn meaning(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]
     out
 }
 
-/// Under this many vectors there's no distribution to stand out from.
-const FEW: usize = 30;
+/// Under this many vectors one that stands out can hardly pass the gate (of six at most 2.04 deviations out, of ten
+/// 2.85). From here on the scale is the one the project's searches were tuned with.
+const FEW: usize = 10;
 
 fn meaning_of_many(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> Vec<f64> {
     let counts = |row: usize| sets_scale.is_none_or(|s| s[row]);
@@ -731,6 +732,10 @@ mod tests {
         assert!(few(&[0.6, 0.58, 0.3]).iter().take(2).all(|z| *z > 2.0));
         assert!(few(&[0.31, 0.28, 0.3, 0.27, 0.33]).iter().all(|z| *z < 2.0));
         assert!(few(&[0.4]).iter().all(|z| *z < 2.0));
+        // From ten on, nothing changes: a sound that has nothing to do with it isn't let in or kept out differently.
+        let scores: Vec<f32> = (0..24).map(|i| 0.3 + 0.01 * (i % 7) as f32 + if i == 3 { 0.2 } else { 0.0 }).collect();
+        let kinds: Vec<Modality> = (0..24).map(|i| if i < 14 { Modality::Text } else { Modality::Image }).collect();
+        assert_eq!(meaning(&scores, &kinds, None), meaning_of_many(&scores, &kinds, None));
     }
 
     #[test]
