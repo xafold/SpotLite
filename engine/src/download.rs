@@ -161,7 +161,8 @@ fn fetch(file: &ModelFile, partial: &Path, before: u64) -> Outcome {
     if written == file.bytes {
         return Outcome::Downloaded(partial.to_path_buf());
     }
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout_read(Duration::from_secs(60)).build();
+    // Through the proxy the system is set up with ($HTTPS_PROXY, $ALL_PROXY), where there's no other way out.
+    let agent = ureq::AgentBuilder::new().try_proxy_from_env(true).redirects(0).timeout_read(Duration::from_secs(60)).build();
     let mut address = url(file);
     let response = loop {
         let mut request = agent.get(&address);
