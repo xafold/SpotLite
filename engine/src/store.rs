@@ -554,18 +554,21 @@ impl Store {
         Ok(counts)
     }
 
-    /// Each file's kind, for search.
-    pub fn file_kinds(&self) -> Result<HashMap<i64, FileKind>> {
-        let mut statement = self.db.prepare("SELECT id, kind FROM files")?;
-        let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
-        let mut kinds = HashMap::new();
-        for row in rows {
-            let (id, kind) = row?;
-            if let Some(kind) = FileKind::parse(&kind) {
+    /// Each file's kind, for search, and the files whose path `shown` turns down.
+    pub fn file_kinds(&self, shown: Option<&dyn Fn(&str) -> bool>) -> Result<(HashMap<i64, FileKind>, HashSet<i64>)> {
+        let mut statement = self.db.prepare("SELECT id, kind, path FROM files")?;
+        let mut rows = statement.query([])?;
+        let (mut kinds, mut hidden) = (HashMap::new(), HashSet::new());
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            if let Some(kind) = FileKind::parse(row.get_ref(1)?.as_str().unwrap_or_default()) {
                 kinds.insert(id, kind);
             }
+            if shown.is_some_and(|shown| !shown(row.get_ref(2).ok().and_then(|p| p.as_str().ok()).unwrap_or_default())) {
+                hidden.insert(id);
+            }
         }
-        Ok(kinds)
+        Ok((kinds, hidden))
     }
 }
 
