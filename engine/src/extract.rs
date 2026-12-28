@@ -15,6 +15,8 @@ pub enum ExtractError {
     Locked,
     /// Not for the index after all, once read (code that a program made, or that holds a private key).
     LeftOut(String),
+    /// No room on the disk to work in: not the file's fault.
+    NoRoom(String),
 }
 
 impl std::fmt::Display for ExtractError {
@@ -23,13 +25,16 @@ impl std::fmt::Display for ExtractError {
             Self::Unreadable(why) => write!(f, "unreadable: {why}"),
             Self::TooSmall(width, height) => write!(f, "small image {width}×{height}"),
             Self::Locked => f.write_str("password-protected"),
-            Self::LeftOut(why) => f.write_str(why),
+            Self::LeftOut(why) | Self::NoRoom(why) => f.write_str(why),
         }
     }
 }
 
 impl From<std::io::Error> for ExtractError {
     fn from(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::StorageFull {
+            return Self::NoRoom(error.to_string());
+        }
         Self::Unreadable(error.to_string())
     }
 }
@@ -101,7 +106,10 @@ pub fn decode(path: &str, min_side: usize) -> Result<(image::RgbImage, Option<St
 fn decode_with_ffmpeg(path: &str) -> Result<image::RgbImage, ExtractError> {
     let output = ffmpeg_output(&["-v", "error", "-nostdin", "-i", path, "-frames:v", "1", "-pix_fmt", "rgb24", "-f",
                                  "image2pipe", "-c:v", "ppm", "-"]);
-    let data = output.map_err(|_| {
+    let data = output.map_err(|error| {
+        if error.to_string().ends_with(NO_FFMPEG) {
+            return error;   // read again once it's there
+        }
         let ext = paths::extension(path);
         ExtractError::Unreadable(if ext == "heic" || ext == "heif" { "this ffmpeg can't read HEIC (8.1 can)".into() } else {
             "can't decode image".into()
@@ -189,7 +197,8 @@ pub fn document_text(path: &str) -> Result<String, ExtractError> {
     }
 }
 
-/// UTF-8 (or UTF-16 with its byte-order mark), else Latin-1.
+/// UTF-8 (or UTF-16 with its byte-order mark), else Latin-1. UTF-8 with a damaged byte here and there is still UTF-8:
+/// read as Latin-1, a Nepali page with one bad byte became nonsense whole.
 pub fn read_text(path: &str) -> Result<String, ExtractError> {
     let bytes = std::fs::read(path)?;
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
@@ -209,7 +218,17 @@ pub fn read_text(path: &str) -> Result<String, ExtractError> {
     }
     match String::from_utf8(bytes) {
         Ok(text) => Ok(text),
-        Err(error) => Ok(error.into_bytes().iter().map(|&b| b as char).collect()),
+        Err(error) => {
+            let bytes = error.into_bytes();
+            let (mut letters, mut damaged) = (0usize, 0usize);
+            for chunk in bytes.utf8_chunks() {
+                letters += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+                damaged += usize::from(!chunk.invalid().is_empty());
+            }
+            Ok(if letters > damaged { String::from_utf8_lossy(&bytes).into_owned() } else {
+                bytes.iter().map(|&b| b as char).collect()
+            })
+        }
     }
 }
 
@@ -331,11 +350,23 @@ fn tool(name: &str) -> PathBuf {
     folders.into_iter().map(|f| f.join(name)).find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name))
 }
 
+/// What a file says that needed ffmpeg or ffprobe when they weren't there: it's read again once they are.
+pub const NO_FFMPEG: &str = "ffmpeg isn't installed (audio and video need it)";
+
+/// Both programs can be started.
+pub fn ffmpeg_available() -> bool {
+    ["ffmpeg", "ffprobe"].iter().all(|name| {
+        let program = tool(name);
+        program.is_absolute() || std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|folder| folder.join(&program).is_file()))
+    })
+}
+
 /// Runs ffmpeg and hands its output to `read` as it comes (a long decode never sits in memory whole).
 fn ffmpeg_stream(arguments: &[&str], mut read: impl FnMut(&[u8]) -> Result<(), ExtractError>) -> Result<(), ExtractError> {
     let mut child = Command::new(tool("ffmpeg")).args(arguments).stdin(Stdio::null()).stdout(Stdio::piped())
         .stderr(Stdio::null()).spawn()
-        .map_err(|_| ExtractError::Unreadable("ffmpeg isn't installed (audio and video need it)".into()))?;
+        .map_err(|_| ExtractError::Unreadable(NO_FFMPEG.into()))?;
     let mut stdout = child.stdout.take().unwrap();
     let mut buffer = vec![0u8; 1 << 16];
     let result = loop {
@@ -369,21 +400,32 @@ fn ffmpeg_output(arguments: &[&str]) -> Result<Vec<u8>, ExtractError> {
     Ok(data)
 }
 
-fn ffprobe(path: &str, entries: &str) -> Option<String> {
-    let output = Command::new(tool("ffprobe"))
-        .args(["-v", "error", "-show_entries", entries, "-of", "default=noprint_wrappers=1:nokey=1", path])
-        .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+/// None: ffprobe can't make sense of the file. An error: there's no ffprobe.
+fn ffprobe(path: &str, arguments: &[&str]) -> Result<Option<String>, ExtractError> {
+    let output = Command::new(tool("ffprobe")).args(["-v", "error"]).args(arguments)
+        .args(["-of", "default=noprint_wrappers=1:nokey=1", path])
+        .stdin(Stdio::null()).stderr(Stdio::null()).output()
+        .map_err(|_| ExtractError::Unreadable(NO_FFMPEG.into()))?;
+    Ok(output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
 pub fn duration(path: &str) -> Option<f64> {
-    ffprobe(path, "format=duration")?.trim().parse::<f64>().ok().filter(|s| s.is_finite() && *s > 0.0)
+    let positive = |text: &str| text.trim().parse::<f64>().ok().filter(|s| s.is_finite() && *s > 0.0);
+    ffprobe(path, &["-show_entries", "format=duration"]).ok()??.lines().find_map(positive)
+}
+
+/// A recording that a browser or a screen recorder wrote as it went doesn't say how long it is: its last packet does
+/// (the packets are read, nothing is decoded).
+fn duration_from_packets(path: &str) -> Option<f64> {
+    let times = ffprobe(path, &["-select_streams", "v:0", "-show_entries", "packet=pts_time"]).ok()??;
+    times.lines().filter_map(|line| line.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0)
+        .max_by(f64::total_cmp)
 }
 
 /// Which kinds of streams the file has: (audio, video).
-fn streams(path: &str) -> (bool, bool) {
-    let text = ffprobe(path, "stream=codec_type").unwrap_or_default();
-    (text.contains("audio"), text.contains("video"))
+fn streams(path: &str) -> Result<(bool, bool), ExtractError> {
+    let text = ffprobe(path, &["-show_entries", "stream=codec_type"])?.unwrap_or_default();
+    Ok((text.contains("audio"), text.contains("video")))
 }
 
 pub const SAMPLE_RATE: usize = 16_000;
@@ -412,7 +454,7 @@ pub fn read_window(path: &Path) -> Result<Vec<f32>, String> {
 /// Sound (a file, or a video's soundtrack) as 16 kHz mono, in `window`-second pieces `hop` seconds apart, silent ones
 /// skipped. One model input ignores anything past 30 s, so windows stay ≤ 30 s. Streams: memory stays at one window.
 pub fn audio_windows(path: &str, window: f64, hop: f64, folder: &Path) -> Result<(Vec<MediaPiece>, f64), ExtractError> {
-    if !streams(path).0 {
+    if !streams(path)?.0 {
         return Ok((vec![], 0.0));
     }
     let duration = duration(path).unwrap_or(0.0);
@@ -464,8 +506,8 @@ pub fn audio_windows(path: &str, window: f64, hop: f64, folder: &Path) -> Result
 /// has sound.
 pub fn keyframes(path: &str, interval: f64, max_pixel: usize, folder: &Path)
     -> Result<(Vec<MediaPiece>, f64, bool), ExtractError> {
-    let (has_audio, has_video) = streams(path);
-    let duration = duration(path).unwrap_or(0.0);
+    let (has_audio, has_video) = streams(path)?;
+    let duration = duration(path).or_else(|| if has_video { duration_from_packets(path) } else { None }).unwrap_or(0.0);
     if duration <= 0.0 || !has_video {
         return Ok((vec![], duration, has_audio));
     }
@@ -552,6 +594,35 @@ mod tests {
         let html = "<html><head><title>x</title></head><body><p>Hello &amp; welcome</p><script>no()</script>\
                     <div>caf&#233;</div></body></html>";
         assert_eq!(plain_text_from_html(html), "Hello & welcome\ncafé");
+    }
+
+    #[test]
+    fn one_bad_byte_leaves_the_rest_readable() {
+        let file = std::env::temp_dir().join(format!("spotlite-text-{}.txt", std::process::id()));
+        let path = file.display().to_string();
+        std::fs::write(&file, ["काठमाडौं नेपालको राजधानी हो।".as_bytes(), b"\xff ok"].concat()).unwrap();
+        assert!(read_text(&path).unwrap().starts_with("काठमाडौं नेपालको"));
+        std::fs::write(&file, b"Le caf\xe9 est tr\xe8s bon").unwrap();   // Latin-1
+        assert_eq!(read_text(&path).unwrap(), "Le café est très bon");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_recording_without_a_duration_gets_frames() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("spotlite-live-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // Matroska down a pipe: ffmpeg can't go back to write the duration.
+        let data = ffmpeg_output(&["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10", "-t", "6",
+                                   "-c:v", "mjpeg", "-f", "matroska", "-live", "1", "-"]).unwrap();
+        let file = folder.join("live.mkv");
+        std::fs::write(&file, data).unwrap();
+        assert_eq!(duration(&file.display().to_string()), None);
+        let (frames, seconds, _) = keyframes(&file.display().to_string(), 2.0, 160, &folder).unwrap();
+        assert!(!frames.is_empty() && (5.0..7.0).contains(&seconds), "{} frames, {seconds} s", frames.len());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
