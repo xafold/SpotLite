@@ -16,6 +16,7 @@ const ROWS_PER_GROUP = 6;
 const FIELD_HEIGHT = 56;
 const PANEL_HEIGHT = 480;
 const WEAKER = "\u0000weaker";     // the selectable row that folds and unfolds the weaker matches
+const MORE = "\u0000more:";        // … and the one, with its group's title, that shows the rest of a group
 const isMac = /Mac/.test(navigator.platform);
 const isWindows = /Win/.test(navigator.platform);
 const MOD = isMac ? "⌘" : "Ctrl+";
@@ -40,6 +41,7 @@ const $dig = $("dig"), $digLabel = $("dig-label"), $progress = $("progress");
 
 const state = {
   generation: 0,
+  shownGeneration: 0,    // the generation the results showing belong to: behind while a new query is being searched
   finalGeneration: -1,   // the generation whose meaning results are showing: late keyword results don't replace them
   openOnResults: -1,     // Enter came before this generation's results: open its top one when they arrive
   timer: null,
@@ -55,7 +57,8 @@ const state = {
   weaker: [],
   groups: [],
   showWeaker: false,
-  selection: null,       // a result's path, or WEAKER
+  expanded: new Set(),   // the groups shown whole
+  selection: null,       // a result's path, WEAKER, or MORE with a group's title
   navigated: false,      // the arrow keys moved the selection since the last edit
   encoder: "stopped",
   height: FIELD_HEIGHT,
@@ -71,6 +74,7 @@ function queryChanged() {
   const generation = ++state.generation;
   clearTimeout(state.timer);
   state.navigated = false;
+  state.expanded.clear();
   state.error = null;
   const typed = $query.value.trim();
   // "search: what" searches the web (quotes around it are fine), not your files.
@@ -113,6 +117,7 @@ function queryChanged() {
 }
 
 function show(reply, text, phase) {
+  state.shownGeneration = state.generation;
   const hits = reply.hits || [];
   const strong = Math.min(reply.strong ?? hits.length, hits.length);
   state.text = text;
@@ -127,7 +132,11 @@ function show(reply, text, phase) {
     groups.get(title).push(hit);
   }
   const perGroup = state.isCode ? ROWS_PER_GROUP * 3 : ROWS_PER_GROUP;
-  state.groups = [...groups].map(([title, rows]) => ({ title, rows: rows.slice(0, perGroup), total: rows.length }));
+  state.groups = [...groups].map(([title, rows]) => ({
+    title, all: rows, perGroup,
+    // One more than fits is shown too: its row takes no more room than "1 more" would.
+    get rows() { return state.expanded.has(title) || rows.length <= perGroup + 1 ? rows : rows.slice(0, perGroup); },
+  }));
   if (!state.navigated) state.showWeaker = false;
   // Follow the top hit until you pick something with the arrow keys.
   const ids = rowIDs();
@@ -137,15 +146,22 @@ function show(reply, text, phase) {
 
 function failed(error) {
   state.error = String(error);
+  state.openOnResults = -1;
   renderFooter();
 }
 
 function rowIDs() {
   return [
-    ...state.groups.flatMap((group) => group.rows.map((hit) => hit.path)),
+    ...state.groups.flatMap((group) => [...group.rows.map((hit) => hit.path),
+                                        ...(group.rows.length < group.all.length ? [MORE + group.title] : [])]),
     ...(state.weaker.length ? [WEAKER] : []),
     ...(state.showWeaker ? state.weaker.map((hit) => hit.path) : []),
   ];
+}
+
+/// The results showing are still the last query's: nothing in them is what's asked for now, unless it was picked.
+function isBehind() {
+  return state.shownGeneration !== state.generation && !state.navigated;
 }
 
 function selectedHit() {
@@ -157,6 +173,17 @@ function move(step) {
   if (!ids.length) return;
   const index = ids.indexOf(state.selection);
   state.selection = ids[Math.max(0, Math.min(ids.length - 1, (index < 0 ? -1 : index) + step))];
+  state.navigated = true;
+  render();
+}
+
+/// The rest of a group, its first new row selected.
+function showMore(title) {
+  const group = state.groups.find((group) => group.title === title);
+  if (!group) return;
+  const next = group.all[group.rows.length];
+  state.expanded.add(title);
+  state.selection = next.path;
   state.navigated = true;
   render();
 }
@@ -191,10 +218,10 @@ function hideWeb() {
 
 function openSelected() {
   if (state.phase === "web") return showWeb();
-  const hit = selectedHit();
+  const hit = isBehind() ? null : selectedHit();
   if (hit) invoke("open_hit", { hit: openable(hit) }).catch(failed);
-  // Enter before there's a result (the search service just started, or no file has the words): the top one opens
-  // when the meaning results arrive.
+  // Enter before there's a result (the search service just started, or no file has the words), or while the last
+  // query's still show: the top one opens when the meaning results arrive.
   else if (state.finalGeneration !== state.generation) state.openOnResults = state.generation;
 }
 
@@ -209,10 +236,10 @@ function openable(hit) {
 function wordOnPage(hit) {
   if (hit.kind !== "pdf" || !hit.excerpt) return null;
   // The whole query when the page has it as typed ("Loan Lens"), as the page writes it.
-  const plain = hit.excerpt.replace(/[«»]/g, "");
+  const plain = plainExcerpt(hit);
   const at = plain.toLowerCase().indexOf(state.text.toLowerCase());
   if (/\s/.test(state.text.trim()) && at >= 0) return plain.slice(at, at + state.text.length);
-  const marked = [...hit.excerpt.matchAll(/«([^»]+)»/g)].map((match) => match[1].trim());
+  const marked = !hit.marked ? [] : [...hit.excerpt.matchAll(/«([^»]+)»/g)].map((match) => match[1].trim());
   const words = marked.length ? marked : state.text.split(/[^\p{L}\p{N}_]+/u).filter((word) => word.length >= 4
     && new RegExp(`(^|[^\\p{L}\\p{N}_])${word}($|[^\\p{L}\\p{N}_])`, "iu").test(hit.excerpt));
   return words.sort((a, b) => b.length - a.length)[0] || null;
@@ -226,13 +253,13 @@ function openPlace(hit) {
 }
 
 function revealSelected() {
-  const hit = selectedHit();
+  const hit = isBehind() ? null : selectedHit();
   if (hit) invoke("reveal", { path: hit.path }).catch(failed);
 }
 
 /// The selected result's full path on the clipboard; its "Copy path" button says so for a moment.
 function copySelected() {
-  const hit = selectedHit();
+  const hit = isBehind() ? null : selectedHit();
   if (!hit) return;
   invoke("copy_path", { path: hit.path }).then(() => {
     const button = document.querySelector(".buttons .copy");
@@ -254,6 +281,7 @@ function render() {
   }
   $body.hidden = empty;
   $footer.hidden = empty;
+  $query.setAttribute("aria-expanded", String(!empty));
   if (state.phase !== "web") hideWeb();
   if (empty) return;
   renderList();
@@ -271,9 +299,17 @@ function renderList() {
     if (GROUP_DOT[group.title]) title.style.setProperty("--dot", `var(--k-${GROUP_DOT[group.title]})`);
     $list.append(title);
     for (const hit of group.rows) $list.append(row(hit));
+    const left = group.all.length - group.rows.length;
+    if (left > 0) {
+      const more = element("div", "weaker more", `${left} more`);
+      asOption(more, MORE + group.title);
+      more.onclick = () => showMore(group.title);
+      $list.append(more);
+    }
   }
   if (state.weaker.length) {
-    const fold = element("div", "weaker" + (state.showWeaker ? " open" : "") + (state.selection === WEAKER ? " selected" : ""));
+    const fold = element("div", "weaker" + (state.showWeaker ? " open" : ""));
+    asOption(fold, WEAKER);
     fold.innerHTML = ICONS.chevron;
     const count = state.weaker.length;
     fold.append(state.showWeaker ? "Weaker matches" : `${count} weaker ${count === 1 ? "match" : "matches"}`);
@@ -281,12 +317,25 @@ function renderList() {
     $list.append(fold);
     if (state.showWeaker) for (const hit of state.weaker) $list.append(row(hit));
   }
-  $list.querySelector(".selected")?.scrollIntoView({ block: "nearest" });
+  const selected = $list.querySelector(".selected");
+  selected?.scrollIntoView({ block: "nearest" });
+  // The keyboard stays in the field: this is how a screen reader hears which result is selected.
+  if (selected) $query.setAttribute("aria-activedescendant", selected.id);
+  else $query.removeAttribute("aria-activedescendant");
+}
+
+/// A row that can be selected: a result, "14 more", or the weaker matches' fold.
+function asOption(node, id) {
+  const selected = state.selection === id;
+  node.id = `option-${$list.querySelectorAll("[role=option]").length}`;
+  node.setAttribute("role", "option");
+  node.setAttribute("aria-selected", String(selected));
+  node.classList.toggle("selected", selected);
 }
 
 function row(hit) {
-  const item = element("div", "row" + (state.selection === hit.path ? " selected" : ""));
-  item.setAttribute("role", "option");
+  const item = element("div", "row");
+  asOption(item, hit.path);
   item.append(thumbnail(hit));
   const text = element("div", "row-text");
   const title = element("div", "row-title");
@@ -295,7 +344,7 @@ function row(hit) {
   if (place) title.append(element("span", "badge", place));
   const sub = element("div", "row-sub");
   // The words found, where keyword search found them; else where the file is.
-  if (hit.excerpt && hit.excerpt.includes("«")) sub.innerHTML = marked(hit.excerpt);
+  if (hit.excerpt && hit.marked) sub.innerHTML = marked(hit.excerpt);
   else sub.textContent = folderOf(hit);
   text.append(title, sub);
   item.append(text);
@@ -379,6 +428,12 @@ function renderPreview() {
       "They match much less well than the results above. Press Return to " + (state.showWeaker ? "fold them away." : "show them.")));
     return;
   }
+  if (state.selection?.startsWith(MORE)) {
+    const group = state.groups.find((group) => MORE + group.title === state.selection);
+    const left = group.all.length - group.rows.length;
+    $preview.append(message(`${left} more in ${group.title}`, "Press Return to show them."));
+    return;
+  }
   const hit = selectedHit();
   if (!hit) return;
   $preview.append(picture(hit), facts(hit));
@@ -434,7 +489,7 @@ function picture(hit) {
     }
     default: {
       const passage = element("div", "passage" + (hit.kind === "code" ? " code" : ""));
-      passage.textContent = (hit.excerpt ?? "").replace(/[«»]/g, "");
+      passage.textContent = plainExcerpt(hit);
       ask({ op: "text", segment: hit.segment_id, code: state.isCode })
         .then((reply) => { if (reply.text) passage.innerHTML = highlighted(reply.text, state.text); })
         .catch(() => {});
@@ -451,7 +506,7 @@ function facts(hit) {
   reason.innerHTML = ICONS.found;
   reason.append(element("span", "", reasonOf(hit)));
   box.append(reason);
-  if (hit.excerpt && hit.excerpt.includes("«") && hit.kind !== "doc" && hit.kind !== "code") {
+  if (hit.excerpt && hit.marked && hit.kind !== "doc" && hit.kind !== "code") {
     const words = element("div", "reason-text");
     words.innerHTML = marked(hit.excerpt);
     box.append(words);
@@ -602,6 +657,11 @@ function bytes(count) {
   return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
 
+/// The excerpt without the marks around the words found (a « of the text's own stays).
+function plainExcerpt(hit) {
+  return hit.marked ? (hit.excerpt ?? "").replace(/[«»]/g, "") : hit.excerpt ?? "";
+}
+
 /// An excerpt with the words keyword search found (marked « ») in bold.
 function marked(excerpt) {
   return escaped(excerpt).replace(/«([^»]*)»/g, "<b>$1</b>");
@@ -610,10 +670,15 @@ function marked(excerpt) {
 /// A passage with the query's words marked where they start a word.
 function highlighted(text, query) {
   const words = [...new Set(query.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter((word) => word.length > 1))];
-  let html = escaped(text);
-  if (!words.length) return html;
+  if (!words.length) return escaped(text);
   const pattern = new RegExp(`(?<![\\p{L}\\p{N}])(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "giu");
-  return html.replace(pattern, "<mark>$1</mark>");
+  // Found in the text, escaped after: "amp" isn't in "R&D", though it is in "R&amp;D".
+  let html = "", from = 0;
+  for (const match of text.matchAll(pattern)) {
+    html += `${escaped(text.slice(from, match.index))}<mark>${escaped(match[0])}</mark>`;
+    from = match.index + match[0].length;
+  }
+  return html + escaped(text.slice(from));
 }
 
 function escaped(text) {
@@ -634,11 +699,16 @@ function kindIcon(kind) {
   return icon;
 }
 
-/// The helper's JPEG of a page, a frame or a picture, asked for once per file and place.
+/// The helper's JPEG of a page, a frame or a picture, asked for once per file and place. A helper that starts throws
+/// the last one's away, so they're forgotten when it goes; one that couldn't be made is asked for again next time.
 const renders = new Map();
 function rendered(path, kind, loc, pixels) {
   const key = `${path}|${kind}|${loc}|${pixels}`;
-  if (!renders.has(key)) renders.set(key, ask({ op: "render", path, kind, loc, pixels }).then((reply) => reply.image));
+  if (!renders.has(key)) {
+    const made = ask({ op: "render", path, kind, loc, pixels }).then((reply) => reply.image);
+    renders.set(key, made);
+    made.catch(() => { if (renders.get(key) === made) renders.delete(key); });
+  }
   return renders.get(key);
 }
 
@@ -674,10 +744,13 @@ document.addEventListener("keydown", (event) => {
       move(event.key === "ArrowDown" ? 1 : -1);
       break;
     case "Enter":
+      // On a button that Tab went to, Enter presses that button.
+      if (document.activeElement?.tagName === "BUTTON" && !modifier) return;
       event.preventDefault();
       if (state.phase === "web" && (modifier || event.shiftKey)) openWeb(!modifier);
       else if (modifier) revealSelected();
-      else if (state.selection === WEAKER) toggleWeaker();
+      else if (state.selection === WEAKER && !isBehind()) toggleWeaker();
+      else if (state.selection?.startsWith(MORE) && !isBehind()) showMore(state.selection.slice(MORE.length));
       else openSelected();
       break;
     case "C":
@@ -719,6 +792,7 @@ tauri.event.listen("helper", ({ payload }) => {
     state.encoder = event.state;
     if (state.phase !== "empty") renderFooter();
   }
+  if (from === "search" && (event.event === "exit" || event.event === "ready")) renders.clear();
   if (from === "index") {
     indexEvent(event);
     if (state.phase !== "empty") renderFooter();
@@ -729,7 +803,7 @@ tauri.event.listen("helper", ({ payload }) => {
 
 /// The pill in the field: "New files" looks for files that are new or changed since the last index and reads only
 /// those (the rest keep what was read of them). It also says how indexing is going, whoever started it.
-const dig = { asked: false, found: 0, indexed: 0, timer: null };
+const dig = { asked: false, found: 0, indexed: 0, unread: 0, timer: null };
 
 function showDig(stateName, label, title) {
   clearTimeout(dig.timer);
@@ -755,6 +829,7 @@ async function indexNewFiles() {
   dig.asked = true;
   dig.found = 0;
   dig.indexed = 0;
+  dig.unread = 0;
   showDig("looking", "Looking for new files…");
   showProgress(0, null);
   try {
@@ -774,7 +849,9 @@ function indexEvent(event) {
     case "file":
       if (!event.total) break;
       state.indexing = { done: event.done, total: event.total };
-      if (dig.asked) dig.indexed += 1;   // the sync just asked for, or one that was already under way
+      // The sync just asked for, or one that was already under way.
+      if (dig.asked && event.state === "failed") dig.unread += 1;
+      else if (dig.asked) dig.indexed += 1;
       showDig("indexing", `Indexing ${event.done}/${event.total}`);
       showProgress(event.done, event.total);
       break;
@@ -792,10 +869,16 @@ function indexEvent(event) {
     case "idle":
     case "exit":
       state.indexing = null;
+      if (event.crashed) {   // the shell starts another helper, which goes on
+        settle("error", "Indexing stopped");
+        break;
+      }
       if (dig.asked) {
         dig.asked = false;
-        const count = Math.max(dig.found, dig.indexed);
-        settle("done", count ? `${count} new indexed` : "No new files");
+        const count = Math.max(dig.found - dig.unread, dig.indexed);
+        const unread = dig.unread ? `${dig.unread} couldn't be read` : "";
+        if (unread) settle("error", count ? `${count} new, ${unread}` : unread);
+        else settle("done", count ? `${count} new indexed` : "No new files");
       } else if ($dig.dataset.state === "indexing" || $dig.dataset.state === "looking") {
         settle("done", "Up to date");
       }
@@ -856,6 +939,8 @@ invoke("debug_sizes").then(async (spec) => {
     const query = rest.join("=");
     if (query === "!weaker") {
       if (state.weaker.length) toggleWeaker();
+    } else if (query.startsWith("!more:")) {
+      showMore(query.slice(6));
     } else if (query === "!open") {
       openSelected();
     } else if (query.startsWith("!enter:")) {
