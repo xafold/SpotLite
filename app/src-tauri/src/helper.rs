@@ -182,14 +182,18 @@ impl SearchService {
 
 /// `spotlite index-service`: syncs the index with the folders, indexes what's new, and exits once it's done. `run` starts
 /// it, asks the running one to sync again, or, when the folders changed (another launch), starts it over with them.
+/// Its last event is {"event": "exit"}, with "crashed": true when it ended by itself in the middle of its work.
 pub struct IndexService {
-    running: Mutex<Option<(Child, ChildStdin, Vec<String>)>>,
+    running: Arc<Mutex<Option<(Child, ChildStdin, Vec<String>)>>>,
     on_event: EventSink,
 }
 
+/// How the helper ends when it isn't a crash: done, a problem it told about, or a file it stopped on (the watchdog).
+const EXPECTED_EXITS: [i32; 3] = [0, 1, 75];
+
 impl IndexService {
     pub fn new(on_event: impl Fn(Value) + Send + Sync + 'static) -> IndexService {
-        IndexService { running: Mutex::new(None), on_event: Arc::new(on_event) }
+        IndexService { running: Arc::default(), on_event: Arc::new(on_event) }
     }
 
     pub fn run(&self, launch: &Launch) -> Result<(), String> {
@@ -204,17 +208,22 @@ impl IndexService {
             }
         }
         let (child, stdin, stdout) = launch.spawn()?;
-        let on_event = self.on_event.clone();
+        let (id, on_event, processes) = (child.id(), self.on_event.clone(), self.running.clone());
+        *running = Some((child, stdin, launch.args.clone()));
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
-                if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                // Its own goodbye waits for how the process ended.
+                if let Some(event) = serde_json::from_str::<Value>(&line).ok().filter(|event| event["event"] != "exit") {
                     on_event(event);
                 }
             }
-            on_event(json!({"event": "exit"}));
+            // Still ours: it ended by itself (one that was stopped has been taken out).
+            let status = processes.lock().unwrap().as_mut().filter(|(child, ..)| child.id() == id)
+                .and_then(|(child, ..)| child.wait().ok());
+            let crashed = status.is_some_and(|status| !status.code().is_some_and(|code| EXPECTED_EXITS.contains(&code)));
+            on_event(json!({"event": "exit", "crashed": crashed}));
         });
-        *running = Some((child, stdin, launch.args.clone()));
         Ok(())
     }
 
@@ -269,5 +278,37 @@ impl ModelDownload {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// The events of a helper that is this shell script.
+    fn events(script: &str) -> Vec<Value> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        let service = IndexService::new(move |event| { let _ = sender.lock().unwrap().send(event); });
+        let launch = Launch { program: "/bin/sh".into(), args: vec!["-c".into(), script.into()], env: vec![], log: None,
+                              background: false };
+        service.run(&launch).unwrap();
+        let mut seen = vec![];
+        while let Ok(event) = receiver.recv_timeout(Duration::from_secs(5)) {
+            let last = event["event"] == "exit";
+            seen.push(event);
+            if last {
+                break;
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn tells_a_crash_from_the_end() {
+        let done = events(r#"echo '{"event":"idle"}'; echo '{"event":"exit"}'"#);
+        assert_eq!(done, [json!({"event": "idle"}), json!({"event": "exit", "crashed": false})]);
+        assert_eq!(events("kill -SEGV $$"), [json!({"event": "exit", "crashed": true})]);
+        assert_eq!(events("exit 75"), [json!({"event": "exit", "crashed": false})]);
     }
 }

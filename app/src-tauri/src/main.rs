@@ -18,7 +18,7 @@ use options::{Options, DEFAULT_HOTKEY};
 use serde_json::{json, Value};
 use settings::Settings;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -53,6 +53,9 @@ struct Shell {
     index_item: Mutex<Option<MenuItem<Wry>>>,
     /// When the search service last reloaded the index (while indexing, at most every few seconds).
     reloaded: Mutex<Instant>,
+    /// Index helpers in a row that crashed, and downloads of the model in a row that failed.
+    index_crashes: AtomicU32,
+    model_failures: AtomicU32,
     /// Debug runs with setup: the panel's query waits until the first index is in.
     debug_query_sent: AtomicBool,
     logs: PathBuf,
@@ -99,7 +102,8 @@ impl Shell {
     /// `index-service` for the folders as they are now.
     fn index_launch(&self) -> Launch {
         let settings = self.settings.lock().unwrap().clone();
-        let mut args = vec!["index-service".to_string(), "--backfill".to_string()];
+        // --prune: what was indexed from folders taken out since leaves the index.
+        let mut args = vec!["index-service".to_string(), "--backfill".to_string(), "--prune".to_string()];
         args.extend(self.index_arguments());
         for folder in &settings.skipped {
             args.extend(["--exclude".to_string(), folder.clone()]);
@@ -271,6 +275,10 @@ fn index_new_files(app: AppHandle) -> Result<(), String> {
     if !shell.is_set_up() || shell.folders().is_empty() {
         return Err("Choose folders first".into());
     }
+    if shell.model_state.lock().unwrap()["state"] == "failed" {
+        start_model(&app);
+        return Err("Trying the model download again".into());
+    }
     if !shell.model_ready() {
         return Err("The model is still downloading".into());
     }
@@ -280,11 +288,12 @@ fn index_new_files(app: AppHandle) -> Result<(), String> {
 /// Opens a result in its default app, where it matched when the app can be told (open_at.rs).
 #[tauri::command]
 fn open_hit(app: AppHandle, hit: open_at::Hit) -> Result<(), String> {
-    hide_panel(app.clone());
-    if open_at::open(&hit)? {
-        return Ok(());
+    // The panel goes once it has worked: what went wrong is said there.
+    if !open_at::open(&hit)? {
+        app.opener().open_path(hit.path, None::<&str>).map_err(|error| error.to_string())?;
     }
-    app.opener().open_path(hit.path, None::<&str>).map_err(|error| error.to_string())
+    hide_panel(app);
+    Ok(())
 }
 
 /// The result's app can be told where in it to open: the panel's button says "Open at p. 12".
@@ -301,11 +310,11 @@ fn open_web(app: AppHandle, query: String, here: bool) -> Result<(), String> {
     let url = browser::panel_url().unwrap_or_else(|| open_at::search_url(&query));
     #[cfg(not(target_os = "linux"))]
     let url = open_at::search_url(&query);
-    hide_panel(app.clone());
-    if here && open_at::open_here(&url)? || open_at::open_url(&url)? {
-        return Ok(());
+    if !(here && open_at::open_here(&url)? || open_at::open_url(&url)?) {
+        app.opener().open_url(url, None::<&str>).map_err(|error| error.to_string())?;
     }
-    app.opener().open_url(url, None::<&str>).map_err(|error| error.to_string())
+    hide_panel(app);
+    Ok(())
 }
 
 /// Where the panel's results area is, in its page's pixels.
@@ -366,8 +375,9 @@ async fn copy_path(app: AppHandle, path: String) -> Result<(), String> {
 /// Shows a result in the file manager, selected.
 #[tauri::command]
 fn reveal(app: AppHandle, path: String) -> Result<(), String> {
-    hide_panel(app.clone());
-    app.opener().reveal_item_in_dir(path).map_err(|error| error.to_string())
+    app.opener().reveal_item_in_dir(path).map_err(|error| error.to_string())?;
+    hide_panel(app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -565,6 +575,8 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         code_item: Mutex::new(None),
         index_item: Mutex::new(None),
         reloaded: Mutex::new(Instant::now()),
+        index_crashes: AtomicU32::new(0),
+        model_failures: AtomicU32::new(0),
         debug_query_sent: AtomicBool::new(false),
         logs,
     });
@@ -587,13 +599,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     tauri::async_runtime::spawn(async move {
         let _ = warm.search.ask(json!({"op": "status"})).await;
     });
-    let mut download = vec!["download-model".to_string()];
-    if let Some(models) = &shell.options.models {
-        download.extend(["--to".to_string(), models.display().to_string()]);
-    }
-    if let Err(error) = shell.model.run(&shell.launch(download, "model.log")) {
-        model_event(&handle, json!({"event": "error", "message": error}));
-    }
+    start_model(&handle);
     if shell.is_set_up() {
         watch_folders(&handle);
     } else {
@@ -641,10 +647,23 @@ fn watch_folders(app: &AppHandle) {
     run_index(app);
 }
 
-/// Has the index helper sync and index, once there's a model and a folder.
+/// Checks the model, and fetches it if it's missing.
+fn start_model(app: &AppHandle) {
+    let shell = app.state::<Arc<Shell>>();
+    let mut download = vec!["download-model".to_string()];
+    if let Some(models) = &shell.options.models {
+        download.extend(["--to".to_string(), models.display().to_string()]);
+    }
+    if let Err(error) = shell.model.run(&shell.launch(download, "model.log")) {
+        model_event(app, json!({"event": "error", "message": error}));
+    }
+}
+
+/// Has the index helper sync and index, once there's a folder. Without the model it only lists the files, which are
+/// then found by their names, and leaves; it's asked again once the model is in.
 fn run_index(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>();
-    if !shell.is_set_up() || shell.folders().is_empty() || !shell.model_ready() {
+    if !shell.is_set_up() || shell.folders().is_empty() {
         return;
     }
     if let Err(error) = shell.index.run(&shell.index_launch()) {
@@ -914,7 +933,11 @@ fn index_event(app: &AppHandle, event: Value) {
             reload(app, false);
         }
         "idle" => {
-            set_status(app, &format!("Up to date · {} files", count("searchable")));
+            let shell = app.state::<Arc<Shell>>();
+            shell.index_crashes.store(0, Ordering::SeqCst);
+            let unwatched = shell.watcher.lock().unwrap().as_ref().is_some_and(|w| !w.problems.is_empty());
+            set_status(app, &format!("Up to date · {} files{}", count("searchable"),
+                                     if unwatched { " · some folders are checked every 10 minutes" } else { "" }));
             enable_index_item(app, true);
             reload(app, true);
             // A debug run through setup searches once the first index is in.
@@ -926,7 +949,9 @@ fn index_event(app: &AppHandle, event: Value) {
             }
         }
         "waiting" => {
-            set_status(app, "Waiting for the model");
+            if app.state::<Arc<Shell>>().model_state.lock().unwrap()["state"] != "downloading" {
+                set_status(app, "Waiting for the model");
+            }
             enable_index_item(app, true);
         }
         "error" => set_status(app, &format!("Indexing: {}", event["message"].as_str().unwrap_or("error"))),
@@ -938,6 +963,14 @@ fn index_event(app: &AppHandle, event: Value) {
             let shell = app.state::<Arc<Shell>>();
             if shell.options.index_folder().is_some_and(|folder| folder.join("stopped-file.json").exists()) {
                 run_index(app);
+            } else if event["crashed"] == true {
+                // Again, a few times: the helper gives a file up once three of them ended on it.
+                if shell.index_crashes.fetch_add(1, Ordering::SeqCst) < 5 {
+                    set_status(app, "Indexing stopped unexpectedly: starting again");
+                    run_index(app);
+                } else {
+                    set_status(app, "Indexing keeps stopping: see index.log in SpotLite's log folder");
+                }
             }
         }
         _ => {}
@@ -960,9 +993,21 @@ fn model_event(app: &AppHandle, event: Value) {
         "verifying" => json!({"state": "checking"}),
         "waiting" => json!({"state": "waiting"}),
         "retry" => json!({"state": "downloading", "problem": event["message"]}),
-        "done" => json!({"state": "ready"}),
+        "done" => {
+            shell.model_failures.store(0, Ordering::SeqCst);
+            json!({"state": "ready"})
+        }
         "error" => {
-            set_status(app, "The model couldn't download");
+            // Again after 1, 2, 4 … minutes, half an hour at most: the network may only have been away.
+            let minutes = 30.min(1u64 << shell.model_failures.fetch_add(1, Ordering::SeqCst).min(5));
+            set_status(app, &format!("The model couldn't download: trying again in {minutes} min"));
+            let (app, shell) = (app.clone(), shell.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(60 * minutes));
+                if shell.model_state.lock().unwrap()["state"] == "failed" {
+                    start_model(&app);
+                }
+            });
             json!({"state": "failed", "message": event["message"]})
         }
         _ => return,
