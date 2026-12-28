@@ -292,6 +292,7 @@ fn estimate(args: &Arguments) -> Result<()> {
 }
 
 fn index(args: &Arguments) -> Result<()> {
+    let folders = args.folders()?;   // before --reindex empties anything
     let store = args.store()?;
     if args.flags.contains("--reindex") {
         store.reset_all()?;
@@ -304,7 +305,6 @@ fn index(args: &Arguments) -> Result<()> {
     indexer.costs_folder = Some(index_folder.clone());
     indexer.check_model()?;
     let mut model = indexer::Model::new(Some(index_folder.join("worker.log")));
-    let folders = args.folders()?;
     let sync = indexer.sync(&folders)?;
     println!("index: {}", paths::tilde(&indexer.store.file.display().to_string()));
     println!("sync: {} new · {} changed · {} moved · {} removed · {} unchanged", sync.added, sync.changed, sync.moved,
@@ -458,6 +458,7 @@ fn watch_parent() {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
         if std::os::unix::process::parent_id() != parent {
+            indexer::SUSPECTS.lock().unwrap().absolve();
             std::process::exit(0);
         }
     });

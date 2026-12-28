@@ -13,7 +13,7 @@ use crate::paths;
 use crate::pdf;
 use crate::store::{FileRecord, Info, Store};
 use crate::text;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -87,6 +87,77 @@ pub static NOW_READING: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 fn start_reading(path: &str) {
     *NOW_READING.lock().unwrap() = Some((path.to_string(), Instant::now()));
+    SUSPECTS.lock().unwrap().update(|s| s.reading = vec![path.to_string()]);
+}
+
+/// Which files the helper is on, on disk (`busy-files.json` beside the index), so that one that ends the whole helper
+/// (a crash in a library, the kernel out of memory) can be told by the next helper. A file that was being read or
+/// embedded when a helper died is a suspect: it's then done alone, with nothing read ahead, and once it has ended three
+/// helpers it isn't tried again until it changes.
+#[derive(Default)]
+pub struct Suspects {
+    file: Option<PathBuf>,
+    reading: Vec<String>,
+    embedding: Vec<String>,
+    /// Path → how many helpers died on it.
+    deaths: BTreeMap<String, u64>,
+}
+
+pub static SUSPECTS: Mutex<Suspects> = Mutex::new(Suspects {
+    file: None, reading: vec![], embedding: vec![], deaths: BTreeMap::new(),
+});
+
+const DEATHS_ALLOWED: u64 = 3;
+
+impl Suspects {
+    /// Reads what an earlier helper left and starts keeping track. Returns the files not to try again.
+    pub fn start(&mut self, folder: &Path) -> Vec<String> {
+        let file = folder.join("busy-files.json");
+        if let Some(left) = std::fs::read(&file).ok().and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok()) {
+            self.deaths = serde_json::from_value(left["deaths"].clone()).unwrap_or_default();
+            let busy: Vec<String> = serde_json::from_value(left["busy"].clone()).unwrap_or_default();
+            for path in busy {
+                *self.deaths.entry(path).or_default() += 1;
+            }
+        }
+        self.file = Some(file);
+        let given_up: Vec<String> = self.deaths.iter().filter(|(_, n)| **n >= DEATHS_ALLOWED).map(|(p, _)| p.clone()).collect();
+        self.update(|s| s.deaths.retain(|_, n| *n < DEATHS_ALLOWED));
+        given_up
+    }
+
+    fn update(&mut self, change: impl FnOnce(&mut Suspects)) {
+        change(self);
+        let Some(file) = &self.file else { return };
+        let busy: BTreeSet<&String> = self.reading.iter().chain(&self.embedding).collect();
+        if busy.is_empty() && self.deaths.is_empty() {
+            let _ = std::fs::remove_file(file);
+        } else {
+            let _ = std::fs::write(file, serde_json::json!({"busy": busy, "deaths": self.deaths}).to_string());
+        }
+    }
+
+    /// The helper ends for a reason that isn't the files' (told to stop, its app is gone): nobody is blamed.
+    pub fn absolve(&mut self) {
+        (self.reading, self.embedding) = (vec![], vec![]);
+        self.update(|_| ());
+        self.file = None;
+    }
+
+    fn is_one(&self, job: &Job) -> bool {
+        job.files.iter().any(|file| self.deaths.contains_key(&file.path))
+    }
+
+    /// The file being embedded, for the watchdog when none is being read.
+    pub fn embedding(&self) -> Option<String> {
+        self.embedding.first().cloned()
+    }
+}
+
+/// Runs `read`; a panic in it (a library that gives up on a damaged file) is that file's problem, not the helper's end.
+fn guarded<T>(read: impl FnOnce() -> std::result::Result<T, ExtractError>) -> std::result::Result<T, ExtractError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|_| Err(ExtractError::Unreadable("reading it failed in a way it shouldn't".into())))
 }
 
 /// Files read and embedded together (images 8 at a time, other files one by one), or one step of a long file.
@@ -117,6 +188,8 @@ struct Prepared {
     folder: PathBuf,
     outcomes: HashMap<usize, Outcome>,
     payload: Payload,
+    /// What stops the run instead: no room on the disk to read files in.
+    stop: Option<String>,
 }
 
 pub struct Indexer {
@@ -156,13 +229,14 @@ impl Indexer {
     /// (no re-embedding), and files that are gone or newly excluded are removed.
     pub fn sync(&self, roots: &[String]) -> Result<SyncSummary> {
         let crawl = crawler::crawl(roots, &self.options);
-        let existing = self.store.files_under(roots)?;
-        let by_path: HashMap<&str, &FileRecord> = existing.iter().map(|f| (f.path.as_str(), f)).collect();
-        let by_inode: HashMap<(u64, u64), &FileRecord> = existing.iter().map(|f| ((f.device, f.inode), f)).collect();
         let seen: HashSet<&str> = crawl.candidates.iter().map(|c| c.path.as_str()).collect();
         let mut moved_from: HashSet<String> = HashSet::new();
         let mut summary = SyncSummary::default();
         self.store.transaction(|| {
+            // Read in the transaction: another indexer may have just added the same files.
+            let existing = self.store.files_under(roots)?;
+            let by_path: HashMap<&str, &FileRecord> = existing.iter().map(|f| (f.path.as_str(), f)).collect();
+            let by_inode: HashMap<(u64, u64), &FileRecord> = existing.iter().map(|f| ((f.device, f.inode), f)).collect();
             for file in &crawl.candidates {
                 if let Some(row) = by_path.get(file.path.as_str()) {
                     if row.size != file.size || (row.mtime - file.mtime).abs() > 0.001 || row.kind != file.kind {
@@ -210,7 +284,8 @@ impl Indexer {
                should_stop: &mut dyn FnMut() -> bool, on_event: &mut dyn FnMut(Event)) -> Result<BTreeMap<String, usize>> {
         let queue = self.store.pending(limit, only)?;
         let total = queue.len();
-        let jobs: Vec<Job> = batches(queue).into_iter().map(|files| Job { files, step: None }).collect();
+        let suspects: HashSet<String> = SUSPECTS.lock().unwrap().deaths.keys().cloned().collect();
+        let jobs: Vec<Job> = batches(queue, &suspects).into_iter().map(|files| Job { files, step: None }).collect();
         let mut states: BTreeMap<String, usize> = BTreeMap::new();
         let mut done = 0;
         self.process(model, jobs, should_stop, &mut |_, job, results, seconds| {
@@ -281,7 +356,13 @@ impl Indexer {
                 Some(handle) => handle.join().expect("reading a file panicked"),
                 None => self.prepare(job.clone()).join().expect("reading a file panicked"),
             };
-            if index + 1 < jobs.len() {
+            // Nothing is read beside a file that a helper died on: another death is then that file's.
+            let alone = {
+                let mut suspects = SUSPECTS.lock().unwrap();
+                suspects.update(|s| s.embedding = job.files.iter().map(|f| f.path.clone()).collect());
+                suspects.is_one(job) || jobs.get(index + 1).is_some_and(|next| suspects.is_one(next))
+            };
+            if index + 1 < jobs.len() && !alone {
                 ahead = Some(self.prepare(jobs[index + 1].clone()));
             }
             if skip(job) {
@@ -291,6 +372,12 @@ impl Indexer {
             let model_was_running = model.is_running();
             let result = self.commit(model, &prepared);
             let _ = std::fs::remove_dir_all(&prepared.folder);
+            SUSPECTS.lock().unwrap().update(|s| {
+                s.embedding.clear();
+                for file in &job.files {
+                    s.deaths.remove(&file.path);
+                }
+            });
             let results = match result {
                 Ok(results) => results,
                 Err(error) => {
@@ -379,6 +466,7 @@ impl Indexer {
         std::thread::spawn(move || {
             let prepared = prepare(job, &options, folder);
             *NOW_READING.lock().unwrap() = None;
+            SUSPECTS.lock().unwrap().update(|s| s.reading.clear());
             prepared
         })
     }
@@ -386,6 +474,9 @@ impl Indexer {
     // MARK: Commit (the indexing thread: the model and the database)
 
     fn commit(&mut self, model: &mut Model, prepared: &Prepared) -> Result<Results> {
+        if let Some(problem) = &prepared.stop {
+            return Err(Error::fatal(problem.clone()));
+        }
         let batch = &prepared.job.files;
         let later = prepared.job.step.is_some();
         if let (Some(step), Some(outcome)) = (&prepared.job.step, prepared.outcomes.get(&0)) {
@@ -455,6 +546,7 @@ impl Indexer {
                         continue;
                     }
                 };
+                self.store.make_way(file.id, None)?;
                 self.store.add_segment(file.id, SegmentKind::Image, Modality::Image, None, None, None, None, Some(vector))?;
                 // The words on screen are for keyword search only; meaning comes from the picture alone.
                 if !ocr.is_empty() {
@@ -506,6 +598,7 @@ impl Indexer {
                 .map(|p| prompt(p.garbled.as_deref().unwrap())).collect::<Vec<_>>()).map_err(Error::fatal)?;
         }
         self.store.transaction(|| {
+            self.store.make_way(file.id, later.then_some(read))?;
             // Meaning only: the garbled words are never shown or matched against what you type.
             for (page, vector) in garbled_pages.iter().zip(&garbled_vectors) {
                 self.store.add_segment(file.id, SegmentKind::Page, Modality::Text, Some(page.number as f64), None, None,
@@ -566,6 +659,7 @@ impl Indexer {
         let end = total.min(self.options.max_chunks);
         let unread = read.end < end;
         self.store.transaction(|| {
+            self.store.make_way(file.id, later.then_some(read))?;
             for (offset, chunk) in chunks.iter().enumerate() {
                 self.store.add_segment(file.id, SegmentKind::Chunk, Modality::Text, Some((read.start + offset + 1) as f64),
                                        None, Some(&text::excerpt(chunk, 240)), Some(chunk),
@@ -610,6 +704,7 @@ impl Indexer {
         let vector: HashMap<usize, Vec<f32>> = worded.iter().copied().zip(vectors).collect();
         let kind = if code.cells.is_none() { SegmentKind::Lines } else { SegmentKind::Cells };
         self.store.transaction(|| {
+            self.store.make_way(file.id, None)?;
             for (offset, piece) in code.pieces.iter().enumerate() {
                 self.store.add_segment(file.id, kind, Modality::Text, Some(piece.first as f64), Some(piece.last as f64),
                                        Some(&code::summary(&piece.text)), Some(&piece.text),
@@ -640,6 +735,7 @@ impl Indexer {
         let vectors: Vec<_> = pieces.iter()
             .map(|piece| extract::read_window(&piece.path).and_then(|samples| worker.embed_audio(&samples))).collect();
         self.store.transaction(|| {
+            self.store.make_way(file.id, None)?;
             for (piece, vector) in pieces.iter().zip(&vectors) {
                 self.store.add_segment(file.id, SegmentKind::Audio, Modality::Audio, Some(piece.start), Some(piece.end),
                                        None, None, vector.as_ref().ok().map(Vec::as_slice))?;
@@ -665,6 +761,7 @@ impl Indexer {
         let sound_vectors: Vec<_> = sound.iter()
             .map(|piece| extract::read_window(&piece.path).and_then(|samples| worker.embed_audio(&samples))).collect();
         self.store.transaction(|| {
+            self.store.make_way(file.id, None)?;
             for (frame, vector) in frames.iter().zip(&frame_vectors) {
                 self.store.add_segment(file.id, SegmentKind::Frame, Modality::Image, Some(frame.start), Some(frame.end),
                                        None, None, vector.as_ref().ok().map(Vec::as_slice))?;
@@ -687,12 +784,12 @@ impl Drop for Indexer {
     }
 }
 
-/// Images and screenshots go to the model 8 at a time; other files one by one.
-fn batches(queue: Vec<FileRecord>) -> Vec<Vec<FileRecord>> {
+/// Images and screenshots go to the model 8 at a time; other files, and those in `alone`, one by one.
+fn batches(queue: Vec<FileRecord>, alone: &HashSet<String>) -> Vec<Vec<FileRecord>> {
     let mut out: Vec<Vec<FileRecord>> = vec![];
     for file in queue {
         let joins = out.last().is_some_and(|batch: &Vec<FileRecord>| {
-            batch.len() < 8 && matches!(batch[0].kind, FileKind::Image | FileKind::Screenshot) && batch[0].kind == file.kind
+            batch.len() < 8 && !alone.contains(&file.path) && !alone.contains(&batch[0].path) && matches!(batch[0].kind, FileKind::Image | FileKind::Screenshot) && batch[0].kind == file.kind
         });
         if joins {
             out.last_mut().unwrap().push(file);
@@ -712,7 +809,10 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
     let mut outcomes: HashMap<usize, Outcome> = HashMap::new();
     let path = batch[0].path.clone();
     start_reading(&path);
-    let result: std::result::Result<Payload, ExtractError> = (|| {
+    let result: std::result::Result<Payload, ExtractError> = guarded(|| {
+        if matches!(batch[0].kind, FileKind::Doc | FileKind::Pdf) && crate::rules::holds_passwords(&path) {
+            return Err(ExtractError::LeftOut("may hold passwords: found by its name only".into()));
+        }
         std::fs::create_dir_all(&folder)?;
         Ok(match batch[0].kind {
             FileKind::Image | FileKind::Screenshot => {
@@ -723,7 +823,7 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
                 let mut ready = vec![];
                 for (slot, file) in batch.iter().enumerate() {
                     start_reading(&file.path);
-                    match extract::prepare_image(&file.path, max_pixel, options.min_image_side, budget) {
+                    match guarded(|| extract::prepare_image(&file.path, max_pixel, options.min_image_side, budget)) {
                         Ok(image) => ready.push((slot, image, String::new())),
                         Err(error @ ExtractError::TooSmall(..)) => {
                             outcomes.insert(slot, Outcome { state: "skipped", detail: error.to_string() });
@@ -784,9 +884,14 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
             }
             FileKind::Code => Payload::Code(code::read(&path, options)?),
         })
-    })();
+    });
+    let mut stop = None;
     let payload = match result {
         Ok(payload) => payload,
+        Err(ExtractError::NoRoom(problem)) => {
+            stop = Some(problem);
+            Payload::Nothing
+        }
         Err(error) => {
             if let ExtractError::LeftOut(_) = error {
                 outcomes.insert(0, Outcome { state: "skipped", detail: error.to_string() });
@@ -798,5 +903,37 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
             Payload::Nothing
         }
     };
-    Prepared { job, folder, outcomes, payload }
+    Prepared { job, folder, outcomes, payload, stop }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_is_the_files_problem() {
+        let result: std::result::Result<(), _> = guarded(|| panic!("a library gave up"));
+        assert!(result.unwrap_err().to_string().starts_with("unreadable"));
+    }
+
+    #[test]
+    fn a_file_that_ends_three_helpers_is_given_up() {
+        let folder = std::env::temp_dir().join(format!("spotlite-suspects-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // Each helper dies on bad.pdf, right after getting through good.pdf.
+        for helper in 1..=3 {
+            let mut suspects = Suspects::default();
+            assert!(suspects.start(&folder).is_empty(), "helper {helper}");
+            suspects.update(|s| s.reading = vec!["/good.pdf".into()]);
+            suspects.update(|s| s.reading = vec!["/bad.pdf".into()]);
+        }
+        assert_eq!(Suspects::default().start(&folder), ["/bad.pdf"]);
+        // Told to stop: nobody's fault.
+        let mut suspects = Suspects::default();
+        assert!(suspects.start(&folder).is_empty());
+        suspects.update(|s| s.reading = vec!["/long.mp4".into()]);
+        suspects.absolve();
+        assert!(!folder.join("busy-files.json").exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

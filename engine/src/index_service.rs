@@ -13,7 +13,7 @@
 //! there (an unplugged drive) or can't be read are skipped, and what was indexed from them stays.
 use crate::emit;
 use crate::error::Result;
-use crate::indexer::{Indexer, Model, NOW_READING};
+use crate::indexer::{Indexer, Model, NOW_READING, SUSPECTS};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::BufRead;
@@ -185,6 +185,15 @@ impl IndexService {
                 }
             }
         }
+        // Nor is one that three helpers in a row died on.
+        for path in SUSPECTS.lock().unwrap().start(&self.folder) {
+            let why = "ended SpotLite's helper three times while being read";
+            for part in self.parts_mut() {
+                if part.indexer.store.mark_stopped(&path, why)? {
+                    emit(json!({"event": "stopped", "path": path, "why": why, "code": part.code()}));
+                }
+            }
+        }
         // What older indexes couldn't read: screenshots' and scans' words, once OCR is there.
         let again = self.main.indexer.store.read_again_once()?;
         if again > 0 {
@@ -219,6 +228,7 @@ impl IndexService {
     }
 
     fn finish(&mut self) {
+        SUSPECTS.lock().unwrap().absolve();
         self.main.indexer.finish();
         if let Some(code) = &self.code {
             code.indexer.finish();
@@ -409,7 +419,10 @@ fn read_commands(shared: Arc<Shared>) {
             match line.trim() {
                 "sync" => flags.sync = true,
                 "sync code" => flags.code_sync = true,
-                "stop" => flags.stop = true,
+                "stop" => {
+                    flags.stop = true;
+                    SUSPECTS.lock().unwrap().absolve();   // the shell may not wait for the file at hand
+                }
                 "backfill on" => flags.backfill = true,
                 "backfill off" => flags.backfill = false,
                 _ => {}
@@ -418,6 +431,7 @@ fn read_commands(shared: Arc<Shared>) {
         shared.wake.notify_all();
     }
     shared.flags.lock().unwrap().stop = true;   // the shell went away
+    SUSPECTS.lock().unwrap().absolve();
     shared.wake.notify_all();
 }
 
@@ -460,8 +474,13 @@ pub fn start_watchdog(folder: PathBuf, memory_limit: u64, time_limit: Duration) 
             None
         };
         if let Some(why) = why {
-            let path = reading.map(|(path, _)| path);
-            let _ = std::fs::write(stopped_file(&folder), json!({"path": path, "why": why}).to_string());
+            // The file being read, else the one the model is on. With neither, no file can be blamed: the next helper
+            // starts as after a crash.
+            let path = reading.map(|(path, _)| path).or_else(|| SUSPECTS.lock().unwrap().embedding());
+            if let Some(path) = &path {
+                let _ = std::fs::write(stopped_file(&folder), json!({"path": path, "why": why}).to_string());
+            }
+            SUSPECTS.lock().unwrap().absolve();
             let shown = path.as_deref().unwrap_or("no file being read");
             emit(json!({"event": "error", "message": format!("watchdog: {why}: {shown}")}));
             eprintln!("watchdog: {why}: {shown}");
