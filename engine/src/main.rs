@@ -381,7 +381,7 @@ fn search_command(args: &Arguments) -> Result<()> {
     let searched = encoded.elapsed();
     // --text: the matched part's whole text, for whoever reads the results next (a person, or an agent).
     let texts: Vec<Option<String>> = if args.flags.contains("--text") {
-        hits.iter().map(|hit| searcher.text_of_segment(hit.segment_id)).collect::<Result<_>>()?
+        hits.iter().map(|hit| searcher.text_of_hit(hit.segment_id)).collect::<Result<_>>()?
     } else {
         vec![None; hits.len()]
     };

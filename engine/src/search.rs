@@ -478,7 +478,18 @@ impl Searcher {
             .optional()?)
     }
 
-    /// Whether keyword search finds `pattern` in any file.
+    /// What to show of a hit: its segment's text, and for a file found by its name, the start of what's in it (a name's
+    /// own text is its folders, for keyword search).
+    pub fn text_of_hit(&self, segment: i64) -> Result<Option<String>> {
+        let named: Option<i64> = self.store.db.prepare_cached("SELECT file FROM segments WHERE id = ? AND kind = 'name'")?
+            .query_row([segment], |row| row.get(0)).optional()?;
+        let Some(file) = named else { return self.text_of_segment(segment) };
+        let first: Option<i64> = self.store.db.prepare_cached(
+            "SELECT id FROM segments WHERE file = ? AND kind != 'name' ORDER BY loc, id LIMIT 1")?
+            .query_row([file], |row| row.get(0)).optional()?;
+        first.map_or(Ok(None), |first| self.text_of_segment(first))
+    }
+
     /// The word as two that are in the index next to each other ("spider man" for "spiderman"), as an FTS5 phrase.
     fn as_two_words(&self, word: &str) -> Result<Option<String>> {
         let letters: Vec<char> = word.chars().collect();
@@ -501,6 +512,7 @@ impl Searcher {
             .query_row([pattern], |row| row.get(0))?)
     }
 
+    /// Whether keyword search finds `pattern` in any file.
     fn is_indexed(&self, pattern: &str) -> Result<bool> {
         Ok(self.store.db.prepare_cached("SELECT 1 FROM fts WHERE fts MATCH ? LIMIT 1")?.query_row([pattern], |_| Ok(())).optional()?
             .is_some())
@@ -742,6 +754,10 @@ mod tests {
         // Marks are the words found; the text's own quotes aren't.
         let excerpt = hits[0].excerpt.as_deref().unwrap();
         assert!(hits[0].marked && excerpt.contains("“annual” «budget»"), "{excerpt}");
+        // Found by its name: its text is shown, not its folders'.
+        let named = searcher.search("plan", None, None, 1, 2.0, None, false).unwrap();
+        assert_eq!(named[0].segment, SegmentKind::Name);
+        assert!(searcher.text_of_hit(named[0].segment_id).unwrap().unwrap().starts_with("the «annual»"));
         // A folder that isn't searched any more, and only files that are there.
         searcher.show(Some(Box::new(|path| path.starts_with("/new/")))).unwrap();
         assert_eq!(searcher.search("budget", None, None, 5, 2.0, None, false).unwrap()[0].path, "/new/plan.pdf");

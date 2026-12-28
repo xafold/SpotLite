@@ -280,7 +280,7 @@ impl State {
                     Some(&self.searcher)
                 };
                 let text = match searcher {
-                    Some(searcher) => searcher.text_of_segment(segment)?,
+                    Some(searcher) => searcher.text_of_hit(segment)?,
                     None => None,
                 };
                 Ok(json!({"text": text}))
